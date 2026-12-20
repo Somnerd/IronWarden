@@ -66,6 +66,7 @@ build/
 
 certs/
 *.pem
+*.jwt
 
 # Teamwork
 .agents/

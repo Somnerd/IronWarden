@@ -21,6 +21,7 @@ hkdf.workspace = true
 hex.workspace = true
 chrono.workspace = true
 serde.workspace = true
+unicode-normalization.workspace = true
 zeroize.workspace = true
 libc.workspace = true
 
@@ -35,6 +36,7 @@ futures.workspace = true
 secrecy.workspace = true
 bincode.workspace = true
 flume.workspace = true
+moka.workspace = true
 r2d2.workspace = true
 r2d2_sqlite.workspace = true
 pdf-extract.workspace = true
@@ -51,5 +53,9 @@ harness = false
 
 [[bench]]
 name = "proxy_benchmark"
+harness = false
+
+[[bench]]
+name = "librarian_benchmark"
 harness = false
 

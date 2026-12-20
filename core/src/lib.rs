@@ -1,5 +1,6 @@
 #![allow(clippy::double_must_use)]
 
+pub mod audit;
 pub mod constants;
 pub mod crypto;
 pub mod error;
@@ -15,4 +16,3 @@ pub use traits::{
     PiiShield, PotentialMiss, Redaction, ScrubbingReport, SessionContext, SessionState,
     StorageProvider, TokenMap, VisionShield,
 };
-pub mod executor;

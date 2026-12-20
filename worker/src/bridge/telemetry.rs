@@ -83,7 +83,11 @@ pub async fn handle_health(
     if storage_ok {
         (
             StatusCode::OK,
-            "IronWarden Bridge: V2.0 Universal AI Gateway Proxy: HEALTHY",
+            concat!(
+                "IronWarden Bridge: v",
+                env!("CARGO_PKG_VERSION"),
+                " Universal AI Gateway Proxy: HEALTHY"
+            ),
         )
             .into_response()
     } else {

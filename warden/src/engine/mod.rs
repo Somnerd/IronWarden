@@ -4,17 +4,14 @@ pub use guardrails::*;
 
 use crate::normalize::Normalizer;
 use crate::shadow_ner::ShadowNer;
-use aes_gcm::{Aes256Gcm, Key, KeyInit};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use hkdf::Hkdf;
 use iw_core::{EnforcementAction, PiiCategory, SovereignError};
-use regex::Regex;
-use secrecy::ExposeSecret;
-use sha2::Sha256;
-use zeroize::Zeroize;
+use regex::{Regex, RegexSet};
+use secrecy::{ExposeSecret, SecretVec};
 
 pub struct WardenEngine {
     pub(crate) dictionary_automaton: AhoCorasick,
+    pub(crate) regex_set: RegexSet,
     pub(crate) individual_regexes: Vec<Regex>,
     pub(crate) rule_ids: Vec<String>,
     pub(crate) rule_actions: Vec<EnforcementAction>,
@@ -23,7 +20,7 @@ pub struct WardenEngine {
     pub(crate) dict_pattern_count: usize,
     pub(crate) ai: Option<crate::ai::HybridNerPool>,
     pub(crate) confidence_threshold: f64,
-    pub(crate) cipher: Aes256Gcm,
+    pub(crate) pepper: SecretVec<u8>,
 }
 
 impl WardenEngine {
@@ -33,16 +30,9 @@ impl WardenEngine {
         heuristics: Vec<crate::config::HeuristicConfig>,
         ai: Option<crate::ai::HybridNerPool>,
         confidence_threshold: f64,
-        pepper: &secrecy::SecretVec<u8>,
+        pepper: &SecretVec<u8>,
     ) -> Result<Self, SovereignError> {
-        // --- CRYPTOGRAPHIC INITIALIZATION (V-19) ---
-        let hk = Hkdf::<Sha256>::new(None, pepper.expose_secret());
-        let mut key_bytes = [0u8; 32];
-        hk.expand(b"warden-v1-grounding-shield", &mut key_bytes)
-            .map_err(|_| SovereignError::InternalError("KDF expansion failed".into()))?;
-        let key = Key::<Aes256Gcm>::from(key_bytes);
-        let cipher = Aes256Gcm::new(&key);
-        key_bytes.zeroize();
+        let pepper_clone = SecretVec::new(pepper.expose_secret().to_vec());
 
         let mut dict_patterns = Vec::new();
         let mut dict_ids = Vec::new();
@@ -59,6 +49,7 @@ impl WardenEngine {
         }
 
         let mut individual_regexes = Vec::new();
+        let mut regex_patterns = Vec::new();
         let mut regex_ids = Vec::new();
         let mut regex_actions = Vec::new();
         let mut regex_categories = Vec::new();
@@ -92,10 +83,14 @@ impl WardenEngine {
                 ))
             })?;
             individual_regexes.push(re);
+            regex_patterns.push(pat);
             regex_ids.push(id);
             regex_actions.push(action);
             regex_categories.push(category);
         }
+
+        let regex_set = RegexSet::new(&regex_patterns)
+            .map_err(|e| SovereignError::ConfigError(format!("Failed to build RegexSet: {}", e)))?;
 
         let dict_pattern_count = dict_patterns.len();
         let dictionary_automaton = AhoCorasickBuilder::new()
@@ -107,6 +102,7 @@ impl WardenEngine {
 
         Ok(Self {
             dictionary_automaton,
+            regex_set,
             individual_regexes,
             rule_ids: [dict_ids, regex_ids].concat(),
             rule_actions: [dict_actions, regex_actions].concat(),
@@ -115,7 +111,7 @@ impl WardenEngine {
             dict_pattern_count,
             ai,
             confidence_threshold,
-            cipher,
+            pepper: pepper_clone,
         })
     }
 }

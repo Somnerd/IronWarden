@@ -1,6 +1,103 @@
 use super::patterns::*;
 use super::{AmbiguousCandidate, ShadowNer};
 
+fn is_nobiliary_particle(w_lower: &str) -> bool {
+    matches!(
+        w_lower,
+        "van"
+            | "von"
+            | "de"
+            | "da"
+            | "del"
+            | "della"
+            | "der"
+            | "den"
+            | "di"
+            | "du"
+            | "al"
+            | "el"
+            | "ibn"
+            | "bin"
+            | "la"
+    )
+}
+
+fn is_base_stopword(w: &str, w_lower: &str) -> bool {
+    LOWERCASE_STOPWORDS.contains(w_lower)
+        || ROLE_NOUN_BLOCKLIST.contains(w)
+        || TECH_AND_COMMON_STOPWORDS.contains(w)
+}
+
+fn is_trailing_non_name(
+    w: &str,
+    w_lower: &str,
+    allow_nobiliary: bool,
+    include_time_words: bool,
+) -> bool {
+    let is_verb_or_adv = (w_lower.ends_with("ed")
+        || w_lower.ends_with("ly")
+        || w_lower.ends_with("ing")
+        || matches!(
+            w_lower,
+            "delay" | "delayed" | "complained" | "reported" | "urgently" | "immediately"
+        )
+        || if include_time_words {
+            matches!(w_lower, "yesterday" | "today" | "tomorrow" | "now")
+        } else {
+            matches!(
+                w_lower,
+                "approved" | "rejected" | "called" | "sent" | "said" | "tells" | "asks" | "asked"
+            )
+        })
+        && !PROTECTED_SURNAMES.contains(w_lower);
+
+    let nobiliary = allow_nobiliary && is_nobiliary_particle(w_lower);
+    (!nobiliary && LOWERCASE_STOPWORDS.contains(w_lower))
+        || ROLE_NOUN_BLOCKLIST.contains(w)
+        || TECH_AND_COMMON_STOPWORDS.contains(w)
+        || is_verb_or_adv
+}
+
+fn prune_conversational_candidate(
+    raw_cand: &str,
+    start: usize,
+    orig_end: usize,
+) -> Option<(usize, String)> {
+    let words: Vec<&str> = raw_cand
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+
+    let w1 = words[0];
+    let w1_lower = w1.to_lowercase();
+    if is_base_stopword(w1, &w1_lower) {
+        return None;
+    }
+    if words.len() == 1 {
+        return Some((orig_end, raw_cand.to_string()));
+    }
+
+    let w2 = words[1];
+    let w2_lower = w2.to_lowercase();
+    if is_trailing_non_name(w2, &w2_lower, true, false) {
+        return Some((start + w1.len(), w1.to_string()));
+    }
+    if words.len() == 2 {
+        return Some((orig_end, raw_cand.to_string()));
+    }
+
+    let w3 = words[2];
+    let w3_lower = w3.to_lowercase();
+    if is_trailing_non_name(w3, &w3_lower, false, true) {
+        Some((start + w1.len() + 1 + w2.len(), format!("{} {}", w1, w2)))
+    } else {
+        Some((orig_end, format!("{} {} {}", w1, w2, w3)))
+    }
+}
+
 impl ShadowNer {
     /// Discovers Track B Ambiguous Candidates (Role anchors, mid-sentence capitalized words, OOV sentence starters)
     /// Excludes spans already covered by Track A or Tier 1 matches.
@@ -53,26 +150,13 @@ impl ShadowNer {
                 continue;
             }
 
-            if self.is_at_sentence_start(text, start) {
-                // If at sentence start, only flag if Out-Of-Vocabulary (not a common English sentence starter)
-                if !COMMON_SENTENCE_STARTERS.contains(word) {
-                    candidates.push(AmbiguousCandidate {
-                        start,
-                        end,
-                        text: word.to_string(),
-                        needs_synthetic_casing: false,
-                    });
-                }
-            } else {
-                // Mid-sentence capitalized word
-                if !COMMON_SENTENCE_STARTERS.contains(word) {
-                    candidates.push(AmbiguousCandidate {
-                        start,
-                        end,
-                        text: word.to_string(),
-                        needs_synthetic_casing: false,
-                    });
-                }
+            if !COMMON_SENTENCE_STARTERS.contains(word) {
+                candidates.push(AmbiguousCandidate {
+                    start,
+                    end,
+                    text: word.to_string(),
+                    needs_synthetic_casing: false,
+                });
             }
         }
 
@@ -93,188 +177,12 @@ impl ShadowNer {
                     raw_cand = &raw_cand[..raw_cand.len() - 1];
                 }
 
-                // Split tokens on whitespace and hyphens to prevent verb-eater bypasses
-                let words: Vec<&str> = raw_cand
-                    .split(|c: char| c.is_whitespace() || c == '-')
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let mut candidate_text = raw_cand.to_string();
-
-                if words.len() == 3 {
-                    let w1 = words[0];
-                    let w2 = words[1];
-                    let w3 = words[2];
-                    let w1_lower = w1.to_lowercase();
-                    let w2_lower = w2.to_lowercase();
-                    let w3_lower = w3.to_lowercase();
-
-                    if LOWERCASE_STOPWORDS.contains(w1_lower.as_str())
-                        || ROLE_NOUN_BLOCKLIST.contains(w1)
-                        || TECH_AND_COMMON_STOPWORDS.contains(w1)
-                    {
-                        continue;
-                    }
-
-                    let is_nobiliary_w2 = matches!(
-                        w2_lower.as_str(),
-                        "van"
-                            | "von"
-                            | "de"
-                            | "da"
-                            | "del"
-                            | "della"
-                            | "der"
-                            | "den"
-                            | "di"
-                            | "du"
-                            | "al"
-                            | "el"
-                            | "ibn"
-                            | "bin"
-                            | "la"
-                    );
-
-                    let is_w2_verb_or_adv = (w2_lower.ends_with("ed")
-                        || w2_lower.ends_with("ly")
-                        || w2_lower.ends_with("ing")
-                        || matches!(
-                            w2_lower.as_str(),
-                            "delay"
-                                | "delayed"
-                                | "complained"
-                                | "reported"
-                                | "approved"
-                                | "rejected"
-                                | "urgently"
-                                | "immediately"
-                                | "called"
-                                | "sent"
-                                | "said"
-                                | "tells"
-                                | "asks"
-                                | "asked"
-                        ))
-                        && !PROTECTED_SURNAMES.contains(w2_lower.as_str());
-
-                    let is_w2_stopword = (!is_nobiliary_w2
-                        && LOWERCASE_STOPWORDS.contains(w2_lower.as_str()))
-                        || ROLE_NOUN_BLOCKLIST.contains(w2)
-                        || TECH_AND_COMMON_STOPWORDS.contains(w2)
-                        || is_w2_verb_or_adv;
-
-                    if is_w2_stopword {
-                        // Drop w2 and w3, keep w1
-                        end = start + w1.len();
-                        candidate_text = w1.to_string();
-                    } else {
-                        // w2 is part of the name. Now check w3
-                        let is_w3_verb_or_adv = (w3_lower.ends_with("ed")
-                            || w3_lower.ends_with("ly")
-                            || w3_lower.ends_with("ing")
-                            || matches!(
-                                w3_lower.as_str(),
-                                "yesterday"
-                                    | "today"
-                                    | "tomorrow"
-                                    | "now"
-                                    | "urgently"
-                                    | "immediately"
-                                    | "delay"
-                                    | "delayed"
-                                    | "complained"
-                                    | "reported"
-                            ))
-                            && !PROTECTED_SURNAMES.contains(w3_lower.as_str());
-
-                        let should_drop_w3 = LOWERCASE_STOPWORDS.contains(w3_lower.as_str())
-                            || ROLE_NOUN_BLOCKLIST.contains(w3)
-                            || TECH_AND_COMMON_STOPWORDS.contains(w3)
-                            || is_w3_verb_or_adv;
-
-                        if should_drop_w3 {
-                            end = start + w1.len() + 1 + w2.len();
-                            candidate_text = format!("{} {}", w1, w2);
-                        } else {
-                            candidate_text = format!("{} {} {}", w1, w2, w3);
-                        }
-                    }
-                } else if words.len() == 2 {
-                    let w1 = words[0];
-                    let w2 = words[1];
-                    let w1_lower = w1.to_lowercase();
-                    let w2_lower = w2.to_lowercase();
-
-                    if LOWERCASE_STOPWORDS.contains(w1_lower.as_str())
-                        || ROLE_NOUN_BLOCKLIST.contains(w1)
-                        || TECH_AND_COMMON_STOPWORDS.contains(w1)
-                    {
-                        continue;
-                    }
-
-                    let is_nobiliary_w2 = matches!(
-                        w2_lower.as_str(),
-                        "van"
-                            | "von"
-                            | "de"
-                            | "da"
-                            | "del"
-                            | "della"
-                            | "der"
-                            | "den"
-                            | "di"
-                            | "du"
-                            | "al"
-                            | "el"
-                            | "ibn"
-                            | "bin"
-                            | "la"
-                    );
-
-                    let is_w2_verb_or_adv = (w2_lower.ends_with("ed")
-                        || w2_lower.ends_with("ly")
-                        || w2_lower.ends_with("ing")
-                        || matches!(
-                            w2_lower.as_str(),
-                            "delay"
-                                | "delayed"
-                                | "complained"
-                                | "reported"
-                                | "approved"
-                                | "rejected"
-                                | "urgently"
-                                | "immediately"
-                                | "called"
-                                | "sent"
-                                | "said"
-                                | "tells"
-                                | "asks"
-                                | "asked"
-                        ))
-                        && !PROTECTED_SURNAMES.contains(w2_lower.as_str());
-
-                    let should_drop_w2 = (!is_nobiliary_w2
-                        && LOWERCASE_STOPWORDS.contains(w2_lower.as_str()))
-                        || ROLE_NOUN_BLOCKLIST.contains(w2)
-                        || TECH_AND_COMMON_STOPWORDS.contains(w2)
-                        || is_w2_verb_or_adv;
-
-                    if should_drop_w2 {
-                        // Drop w2, keep w1
-                        end = start + w1.len();
-                        candidate_text = w1.to_string();
-                    }
-                } else if words.len() == 1 {
-                    let w = words[0];
-                    let w_lower = w.to_lowercase();
-                    if LOWERCASE_STOPWORDS.contains(w_lower.as_str())
-                        || ROLE_NOUN_BLOCKLIST.contains(w)
-                        || TECH_AND_COMMON_STOPWORDS.contains(w)
-                    {
-                        continue;
-                    }
-                } else {
+                let Some((pruned_end, candidate_text)) =
+                    prune_conversational_candidate(raw_cand, start, end)
+                else {
                     continue;
-                }
+                };
+                end = pruned_end;
 
                 if is_span_covered(start, end, confirmed_spans)
                     || candidates.iter().any(|c| start < c.end && end > c.start)
@@ -297,10 +205,7 @@ impl ShadowNer {
             let end = mat.end();
             let word = mat.as_str();
             let word_lower = word.to_lowercase();
-            if LOWERCASE_STOPWORDS.contains(word_lower.as_str())
-                || ROLE_NOUN_BLOCKLIST.contains(word)
-                || TECH_AND_COMMON_STOPWORDS.contains(word)
-            {
+            if is_base_stopword(word, &word_lower) {
                 continue;
             }
             if !is_span_covered(start, end, confirmed_spans)

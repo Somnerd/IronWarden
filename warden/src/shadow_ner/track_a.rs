@@ -2,8 +2,71 @@ use super::patterns::*;
 use super::{ShadowMatch, ShadowNer};
 use iw_core::traits::EnforcementAction;
 use iw_core::PiiCategory;
+use regex::Regex;
+
+fn trim_leading_greetings(text: &str, mut start: usize, end: usize) -> Option<(usize, &str)> {
+    let mut span_text = &text[start..end];
+    while let Some(first_space) =
+        span_text.find(|c: char| c.is_whitespace() || c == '-' || c == '\'')
+    {
+        let first_word = &span_text[..first_space];
+        if COMMON_SENTENCE_STARTERS.contains(first_word) || GREETINGS_BLOCKLIST.contains(first_word)
+        {
+            let next_start = start + first_space;
+            let remaining = text[next_start..end].trim_start();
+            start = end - remaining.len();
+            span_text = &text[start..end];
+        } else {
+            break;
+        }
+    }
+
+    let word_count = span_text
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '\'')
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .count();
+    (word_count >= 2).then_some((start, span_text))
+}
 
 impl ShadowNer {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_track(
+        &self,
+        re: &Regex,
+        clean_text: &str,
+        orig_text: &str,
+        label: &str,
+        skip_sentence_start: bool,
+        action: EnforcementAction,
+        category: PiiCategory,
+        is_ascii: bool,
+        dedup_overlap: bool,
+        matches: &mut Vec<ShadowMatch>,
+    ) {
+        for mat in re.find_iter(clean_text) {
+            let start = mat.start();
+            let end = mat.end();
+            if skip_sentence_start && self.is_at_sentence_start(orig_text, start) {
+                continue;
+            }
+            if !Self::is_valid_name_span(orig_text, start, end) {
+                continue;
+            }
+            if dedup_overlap && matches.iter().any(|m| start < m.end && end > m.start) {
+                continue;
+            }
+            matches.push(ShadowMatch {
+                start,
+                end,
+                label: label.to_string(),
+                action,
+                category,
+                is_ascii,
+            });
+        }
+    }
+
     /// Scans the text and returns Track A High-Certainty heuristic matches.
     pub fn analyze(&self, unicode_text: &str, ascii_text: &str) -> Vec<ShadowMatch> {
         let mut matches = Vec::new();
@@ -11,94 +74,48 @@ impl ShadowNer {
         let clean_ascii = ascii_text.replace('_', " ");
         let clean_unicode = unicode_text.replace('_', " ");
 
-        // 1. Run Configured Heuristics (AFM, AMKA, etc.) on UNICODE
+        // 1. Configured Heuristics (Unicode + ASCII homoglyph resilience V-15)
         for (pattern, label, skip_sentence_start, action, category) in &self.patterns {
-            for mat in pattern.find_iter(&clean_unicode) {
-                let start = mat.start();
-                let end = mat.end();
-
-                if *skip_sentence_start && self.is_at_sentence_start(unicode_text, start) {
-                    continue;
-                }
-
-                if !Self::is_valid_name_span(unicode_text, start, end) {
-                    continue;
-                }
-
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: label.clone(),
-                    action: *action,
-                    category: *category,
-                    is_ascii: false,
-                });
-            }
-
-            // --- SECURITY FIX (V-15): Run heuristics on ASCII for homoglyph resilience ---
-            for mat in pattern.find_iter(&clean_ascii) {
-                let start = mat.start();
-                let end = mat.end();
-
-                if *skip_sentence_start && self.is_at_sentence_start(ascii_text, start) {
-                    continue;
-                }
-
-                if !Self::is_valid_name_span(ascii_text, start, end) {
-                    continue;
-                }
-
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: format!("{}_homoglyph", label),
-                    action: *action,
-                    category: *category,
-                    is_ascii: true,
-                });
-            }
+            self.scan_track(
+                pattern,
+                &clean_unicode,
+                unicode_text,
+                label,
+                *skip_sentence_start,
+                *action,
+                *category,
+                false,
+                false,
+                &mut matches,
+            );
+            let homoglyph_label = format!("{}_homoglyph", label);
+            self.scan_track(
+                pattern,
+                &clean_ascii,
+                ascii_text,
+                &homoglyph_label,
+                *skip_sentence_start,
+                *action,
+                *category,
+                true,
+                false,
+                &mut matches,
+            );
         }
 
         // 2. Track A Branch 1: GLOBAL_NAME_RE on ASCII (Full names, initials, nobiliary particles)
         for mat in GLOBAL_NAME_RE.find_iter(&clean_ascii) {
-            let mut start = mat.start();
             let end = mat.end();
-            let mut span_text = &clean_ascii[start..end];
-
-            // If the span starts with a greeting or common sentence starter (e.g. "Hello John Doe", "Dear Jane Smith"),
-            // trim the leading greeting so the actual name is preserved as a candidate.
-            while let Some(first_space) =
-                span_text.find(|c: char| c.is_whitespace() || c == '-' || c == '\'')
-            {
-                let first_word = &span_text[..first_space];
-                if COMMON_SENTENCE_STARTERS.contains(first_word)
-                    || GREETINGS_BLOCKLIST.contains(first_word)
-                {
-                    let next_start = start + first_space;
-                    let remaining = clean_ascii[next_start..end].trim_start();
-                    start = end - remaining.len();
-                    span_text = &clean_ascii[start..end];
-                } else {
-                    break;
-                }
-            }
-
-            let remaining_words: Vec<&str> = span_text
-                .split(|c: char| c.is_whitespace() || c == '-' || c == '\'')
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            if remaining_words.len() < 2 {
+            let Some((start, span_text)) = trim_leading_greetings(&clean_ascii, mat.start(), end)
+            else {
                 continue;
-            }
-
+            };
             if span_text == "My name"
                 || span_text == "The client"
                 || !Self::is_valid_name_span(ascii_text, start, end)
             {
                 continue;
             }
-
             matches.push(ShadowMatch {
                 start,
                 end,
@@ -115,26 +132,20 @@ impl ShadowNer {
             if mat_str.starts_with("e.g.") || mat_str.starts_with("i.e.") {
                 continue;
             }
-
-            // Guard 1: Reject acronym tails like "U.S. Government" or "Plan A. Next"
             if (mat.start() >= 1 && ascii_text.as_bytes()[mat.start() - 1] == b'.')
                 || (mat.start() >= 2 && ascii_text.as_bytes()[mat.start() - 2] == b'.')
             {
                 continue;
             }
-
             if !Self::is_valid_name_span(ascii_text, mat.start(), mat.end()) {
                 continue;
             }
-
-            // Guard 2: Reject if surname is a known stopword or tech keyword
             let surname = mat.as_str().split_whitespace().last().unwrap_or("");
             if COMMON_SENTENCE_STARTERS.contains(surname)
                 || TECH_AND_COMMON_STOPWORDS.contains(surname)
             {
                 continue;
             }
-
             matches.push(ShadowMatch {
                 start: mat.start(),
                 end: mat.end(),
@@ -146,153 +157,58 @@ impl ShadowNer {
         }
 
         // 4. Track A Branch 3: HONORIFIC_NAME_RE on ASCII (Strict personal titles)
-        for mat in HONORIFIC_NAME_RE.find_iter(&clean_ascii) {
-            if !Self::is_valid_name_span(ascii_text, mat.start(), mat.end()) {
-                continue;
-            }
+        self.scan_track(
+            &HONORIFIC_NAME_RE,
+            &clean_ascii,
+            ascii_text,
+            "POTENTIAL_HONORIFIC_NAME",
+            false,
+            EnforcementAction::Redact,
+            PiiCategory::IndividualName,
+            true,
+            false,
+            &mut matches,
+        );
 
-            matches.push(ShadowMatch {
-                start: mat.start(),
-                end: mat.end(),
-                label: "POTENTIAL_HONORIFIC_NAME".to_string(),
-                action: EnforcementAction::Redact,
-                category: PiiCategory::IndividualName,
-                is_ascii: true,
-            });
-        }
-
-        // 5. Greek morphological name pairs & distinctive suffixes (Track A)
-        for mat in GREEK_NAME_PAIR_RE.find_iter(&clean_ascii) {
-            if !Self::is_valid_name_span(ascii_text, mat.start(), mat.end()) {
-                continue;
-            }
-
-            matches.push(ShadowMatch {
-                start: mat.start(),
-                end: mat.end(),
-                label: "POTENTIAL_GREEK_NAME".to_string(),
-                action: EnforcementAction::Redact,
-                category: PiiCategory::IndividualName,
-                is_ascii: true,
-            });
-        }
-        for mat in GREEK_NAME_PAIR_RE.find_iter(&clean_unicode) {
-            if !Self::is_valid_name_span(unicode_text, mat.start(), mat.end()) {
-                continue;
-            }
-
-            matches.push(ShadowMatch {
-                start: mat.start(),
-                end: mat.end(),
-                label: "POTENTIAL_GREEK_NAME".to_string(),
-                action: EnforcementAction::Redact,
-                category: PiiCategory::IndividualName,
-                is_ascii: false,
-            });
-        }
-        // 5b. Distinctive Greek patronymics in Track A (poulos, akis, idis, etc.)
-        for mat in GREEK_PATRONYMIC_RE.find_iter(&clean_ascii) {
-            let start = mat.start();
-            let end = mat.end();
-            if !Self::is_valid_name_span(ascii_text, start, end) {
-                continue;
-            }
-            if !matches.iter().any(|m| start < m.end && end > m.start) {
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: "POTENTIAL_GREEK_NAME".to_string(),
-                    action: EnforcementAction::Redact,
-                    category: PiiCategory::IndividualName,
-                    is_ascii: true,
-                });
-            }
-        }
-        for mat in GREEK_PATRONYMIC_RE.find_iter(&clean_unicode) {
-            let start = mat.start();
-            let end = mat.end();
-            if !Self::is_valid_name_span(unicode_text, start, end) {
-                continue;
-            }
-            if !matches.iter().any(|m| start < m.end && end > m.start) {
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: "POTENTIAL_GREEK_NAME".to_string(),
-                    action: EnforcementAction::Redact,
-                    category: PiiCategory::IndividualName,
-                    is_ascii: false,
-                });
-            }
-        }
-
-        // Generic single-word Greek morphological case endings (ης|ου|ος|ας|α|ων|η) are demoted to Track B
-        for mat in ARABIC_MORPHOLOGICAL_RE.find_iter(&clean_ascii) {
-            let start = mat.start();
-            let end = mat.end();
-            if !Self::is_valid_name_span(ascii_text, start, end) {
-                continue;
-            }
-            if !matches.iter().any(|m| start < m.end && end > m.start) {
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: "POTENTIAL_ARABIC_NAME".to_string(),
-                    action: EnforcementAction::Redact,
-                    category: PiiCategory::IndividualName,
-                    is_ascii: true,
-                });
-            }
-        }
-        for mat in ARABIC_MORPHOLOGICAL_RE.find_iter(&clean_unicode) {
-            let start = mat.start();
-            let end = mat.end();
-            if !Self::is_valid_name_span(unicode_text, start, end) {
-                continue;
-            }
-            if !matches.iter().any(|m| start < m.end && end > m.start) {
-                matches.push(ShadowMatch {
-                    start,
-                    end,
-                    label: "POTENTIAL_ARABIC_NAME".to_string(),
-                    action: EnforcementAction::Redact,
-                    category: PiiCategory::IndividualName,
-                    is_ascii: false,
-                });
-            }
+        // 5. Greek & Arabic morphological name passes across ASCII + Unicode
+        let dual_passes: &[(&Regex, &str, bool)] = &[
+            (&GREEK_NAME_PAIR_RE, "POTENTIAL_GREEK_NAME", false),
+            (&GREEK_PATRONYMIC_RE, "POTENTIAL_GREEK_NAME", true),
+            (&ARABIC_MORPHOLOGICAL_RE, "POTENTIAL_ARABIC_NAME", true),
+        ];
+        for &(re, label, dedup_overlap) in dual_passes {
+            self.scan_track(
+                re,
+                &clean_ascii,
+                ascii_text,
+                label,
+                false,
+                EnforcementAction::Redact,
+                PiiCategory::IndividualName,
+                true,
+                dedup_overlap,
+                &mut matches,
+            );
+            self.scan_track(
+                re,
+                &clean_unicode,
+                unicode_text,
+                label,
+                false,
+                EnforcementAction::Redact,
+                PiiCategory::IndividualName,
+                false,
+                dedup_overlap,
+                &mut matches,
+            );
         }
 
         // 6. Unicode-aware Greek Title-Case Chain Heuristic
         for mat in self.greek_name_re.find_iter(&clean_unicode) {
-            let mut start = mat.start();
             let end = mat.end();
-            let mut span_text = &clean_unicode[start..end];
-
-            while let Some(first_space) =
-                span_text.find(|c: char| c.is_whitespace() || c == '-' || c == '\'')
-            {
-                let first_word = &span_text[..first_space];
-                if COMMON_SENTENCE_STARTERS.contains(first_word)
-                    || GREETINGS_BLOCKLIST.contains(first_word)
-                {
-                    let next_start = start + first_space;
-                    let remaining = clean_unicode[next_start..end].trim_start();
-                    start = end - remaining.len();
-                    span_text = &clean_unicode[start..end];
-                } else {
-                    break;
-                }
-            }
-
-            let remaining_words: Vec<&str> = span_text
-                .split(|c: char| c.is_whitespace() || c == '-' || c == '\'')
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            if remaining_words.len() < 2 {
+            let Some((start, _)) = trim_leading_greetings(&clean_unicode, mat.start(), end) else {
                 continue;
-            }
-
+            };
             if !Self::is_valid_name_span(unicode_text, start, end) {
                 continue;
             }

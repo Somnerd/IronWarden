@@ -104,6 +104,8 @@ cwIDAQAB
         session_manager: session_manager.clone(),
         jwt_public_key,
         metrics: Arc::new(worker::GatewayMetrics::new()),
+        http_client: BridgeState::default_http_client(),
+        pinned_clients: BridgeState::default_pinned_clients(),
     });
 
     let router = create_bridge_router(state);

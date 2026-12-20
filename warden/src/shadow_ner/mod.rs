@@ -64,16 +64,21 @@ impl ShadowNer {
             return false;
         }
 
-        // Reject if candidate span overlaps with any known geographic proper noun in the source text
-        for geo in GEOGRAPHIC_PROPER_NOUNS.iter() {
-            let mut search_from = 0;
-            while let Some(rel_pos) = text[search_from..].find(geo) {
-                let pos = search_from + rel_pos;
-                let geo_end = pos + geo.len();
-                if start < geo_end && end > pos {
-                    return false;
-                }
-                search_from = pos + geo.len();
+        // Reject if candidate span overlaps with any known geographic proper noun in a bounded local window
+        let max_geo = *GEOGRAPHIC_MAX_LEN;
+        let mut win_start = start.saturating_sub(max_geo);
+        while win_start > 0 && !text.is_char_boundary(win_start) {
+            win_start -= 1;
+        }
+        let mut win_end = end.saturating_add(max_geo).min(text.len());
+        while win_end < text.len() && !text.is_char_boundary(win_end) {
+            win_end += 1;
+        }
+        for mat in GEOGRAPHIC_PROPER_NOUNS_AC.find_overlapping_iter(&text[win_start..win_end]) {
+            let geo_start = win_start + mat.start();
+            let geo_end = win_start + mat.end();
+            if start < geo_end && end > geo_start {
+                return false;
             }
         }
 
