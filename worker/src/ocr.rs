@@ -298,19 +298,6 @@ impl OcrProvider for TesseractOcr {
     }
 }
 
-pub struct AwsTextractOcr {
-    region: String,
-}
-
-#[async_trait]
-impl OcrProvider for AwsTextractOcr {
-    async fn extract_text(&self, _data: &[u8], _mime_type: &str) -> Result<String, SovereignError> {
-        info!("OCR: Routing to AWS Textract in {}...", self.region);
-        // Real implementation would use aws-sdk-textract
-        Ok("Simulated OCR text from AWS Textract".to_string())
-    }
-}
-
 pub struct OcrWorker {
     provider: Box<dyn OcrProvider>,
 }

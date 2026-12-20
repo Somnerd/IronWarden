@@ -16,4 +16,3 @@ pub use traits::{
     PiiShield, PotentialMiss, Redaction, ScrubbingReport, SessionContext, SessionState,
     StorageProvider, TokenMap, VisionShield,
 };
-pub mod executor;

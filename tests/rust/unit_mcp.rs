@@ -88,6 +88,18 @@ impl InferenceGateway for MockRouter {
     async fn route_prompt(&self, prompt: &str, _ctx: &[String]) -> Result<String, SovereignError> {
         Ok(prompt.to_string())
     }
+
+    async fn route_prompt_with_model(
+        &self,
+        prompt: &str,
+        _ctx: &[String],
+        model_override: Option<&str>,
+    ) -> Result<String, SovereignError> {
+        match model_override {
+            Some(m) => Ok(format!("[model:{}] {}", m, prompt)),
+            None => Ok(prompt.to_string()),
+        }
+    }
 }
 
 #[tokio::test]
@@ -465,4 +477,417 @@ async fn test_configurable_mcp_semaphore_permits() {
             None => std::env::remove_var("MCP_SEMAPHORE_PERMITS"),
         }
     }
+}
+
+#[tokio::test]
+async fn test_mcp_initialize_version_and_orchestrate_model_override() {
+    let shield = Arc::new(MockShield);
+    let storage = Arc::new(MockStorage);
+    let router = Arc::new(MockRouter);
+    let sm = LocalSessionManager::new(
+        "file::memory:?cache=shared".into(),
+        &secrecy::SecretVec::new(vec![0u8; 32]),
+    )
+    .unwrap();
+    let sem = Arc::new(Semaphore::new(4));
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "id": "init-1"
+    });
+    let init_res = handle_request_internal(
+        init_req.to_string(),
+        shield.clone(),
+        storage.clone(),
+        router.clone(),
+        sm.clone(),
+        sem.clone(),
+        "test_user".to_string(),
+        "conn1".to_string(),
+        "test_secret".to_string(),
+    )
+    .await
+    .unwrap();
+    let init_json: serde_json::Value = serde_json::from_str(&init_res).unwrap();
+    assert_eq!(
+        init_json["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+
+    let orch_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_orchestrate",
+        "params": {
+            "prompt": "hello world",
+            "model": "qwen2.5:14b"
+        },
+        "id": "orch-1"
+    });
+    let orch_res = handle_request_internal(
+        orch_req.to_string(),
+        shield,
+        storage,
+        router,
+        sm,
+        sem,
+        "test_user".to_string(),
+        "conn1".to_string(),
+        "test_secret".to_string(),
+    )
+    .await
+    .unwrap();
+    let orch_json: serde_json::Value = serde_json::from_str(&orch_res).unwrap();
+    assert_eq!(
+        orch_json["result"]["text"],
+        "[model:qwen2.5:14b] hello world"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_get_compliance_report_and_ocr_ingest_docx() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let shield = Arc::new(MockShield);
+    let storage = Arc::new(MockStorage);
+    let router = Arc::new(MockRouter);
+    let sm = LocalSessionManager::new(
+        "file::memory:?cache=shared".into(),
+        &secrecy::SecretVec::new(vec![0u8; 32]),
+    )
+    .unwrap();
+    let sem = Arc::new(Semaphore::new(4));
+
+    let comp_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_get_compliance_report",
+        "params": { "username": "audit_admin" },
+        "id": "comp-1"
+    });
+    let comp_res = handle_request_internal(
+        comp_req.to_string(),
+        shield.clone(),
+        storage.clone(),
+        router.clone(),
+        sm.clone(),
+        sem.clone(),
+        "test_user".to_string(),
+        "conn1".to_string(),
+        "test_secret".to_string(),
+    )
+    .await
+    .unwrap();
+    let comp_json: serde_json::Value = serde_json::from_str(&comp_res).unwrap();
+    let report_obj = comp_json["result"]
+        .as_object()
+        .expect("Compliance report result must be an object");
+    for field in [
+        "timestamp",
+        "total_redactions",
+        "total_blocks",
+        "period_start",
+        "period_end",
+        "integrity_hash",
+    ] {
+        assert!(
+            report_obj.contains_key(field),
+            "Missing field '{}' in compliance report: {:?}",
+            field,
+            report_obj
+        );
+    }
+
+    // Build an in-memory .docx ZIP containing word/document.xml
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        zip.start_file("word/document.xml", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(
+            br#"<w:document><w:body><w:p><w:r><w:t>Confidential patient Georgios</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let docx_hex = hex::encode(cursor.into_inner());
+
+    let ocr_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_ocr_ingest",
+        "params": {
+            "username": "audit_admin",
+            "data": docx_hex,
+            "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        },
+        "id": "ocr-1"
+    });
+    let ocr_res = handle_request_internal(
+        ocr_req.to_string(),
+        shield,
+        storage,
+        router,
+        sm,
+        sem,
+        "test_user".to_string(),
+        "conn1".to_string(),
+        "test_secret".to_string(),
+    )
+    .await
+    .unwrap();
+    let ocr_json: serde_json::Value = serde_json::from_str(&ocr_res).unwrap();
+    let extracted = ocr_json["result"]["extracted_text"]
+        .as_str()
+        .expect("mcp_ocr_ingest must return extracted_text string");
+    assert!(
+        extracted.contains("Confidential patient Georgios"),
+        "Unexpected DOCX extracted text: {}",
+        extracted
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_hmac_auth_rejects_expired_ttl_and_tampered_signature() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    struct EnvGuard(Option<String>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("WARDEN_ENV", v),
+                None => std::env::remove_var("WARDEN_ENV"),
+            }
+        }
+    }
+
+    let _env_lock = test_env_mutex().lock().await;
+    let _guard = EnvGuard(std::env::var("WARDEN_ENV").ok());
+    std::env::remove_var("WARDEN_ENV");
+
+    let shield = Arc::new(MockShield);
+    let storage = Arc::new(MockStorage);
+    let router = Arc::new(MockRouter);
+    let sm = LocalSessionManager::new(
+        "file::memory:?cache=shared".into(),
+        &secrecy::SecretVec::new(vec![0u8; 32]),
+    )
+    .unwrap();
+    let sem = Arc::new(Semaphore::new(4));
+    let secret = "prod_hmac_secret_for_auth_verification_32b";
+
+    let sign = |method: &str, username: &str, ts: i64, business_json: &str| -> String {
+        let target = format!("{}:{}:{}:{}", method, username, ts, business_json);
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(target.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let business_json = serde_json::to_string(&json!({
+        "prompt": "hello",
+        "username": "alice"
+    }))
+    .unwrap();
+
+    // 1. Expired timestamp (> 5-second TTL window)
+    let expired_ts = now - 30;
+    let expired_sig = sign("mcp_sanitize_prompt", "alice", expired_ts, &business_json);
+    let expired_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_sanitize_prompt",
+        "params": {
+            "username": "alice",
+            "prompt": "hello",
+            "_auth": { "timestamp": expired_ts, "signature": expired_sig }
+        },
+        "id": "auth-exp"
+    });
+    let exp_err = handle_request_internal(
+        expired_req.to_string(),
+        shield.clone(),
+        storage.clone(),
+        router.clone(),
+        sm.clone(),
+        sem.clone(),
+        "test_user".to_string(),
+        "conn1".to_string(),
+        secret.to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(exp_err, SovereignError::UnauthorizedAccess(ref msg) if msg.contains("5-second TTL")),
+        "Expected 5-second TTL UnauthorizedAccess, got: {:?}",
+        exp_err
+    );
+
+    // 2. Fresh timestamp + tampered signature
+    let tampered_sig = "0000000000000000000000000000000000000000000000000000000000000000";
+    let tampered_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_sanitize_prompt",
+        "params": {
+            "username": "alice",
+            "prompt": "hello",
+            "_auth": { "timestamp": now, "signature": tampered_sig }
+        },
+        "id": "auth-tamper"
+    });
+    let tamper_err = handle_request_internal(
+        tampered_req.to_string(),
+        shield.clone(),
+        storage.clone(),
+        router.clone(),
+        sm.clone(),
+        sem.clone(),
+        "test_user".to_string(),
+        "conn1".to_string(),
+        secret.to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(tamper_err, SovereignError::UnauthorizedAccess(ref msg) if msg.contains("Invalid MAC signature")),
+        "Expected Invalid MAC signature UnauthorizedAccess, got: {:?}",
+        tamper_err
+    );
+
+    // 3. Valid canonical signature succeeds
+    let valid_sig = sign("mcp_sanitize_prompt", "alice", now, &business_json);
+    let valid_req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_sanitize_prompt",
+        "params": {
+            "username": "alice",
+            "prompt": "hello",
+            "_auth": { "timestamp": now, "signature": valid_sig }
+        },
+        "id": "auth-ok"
+    });
+    let valid_res = handle_request_internal(
+        valid_req.to_string(),
+        shield,
+        storage,
+        router,
+        sm,
+        sem,
+        "test_user".to_string(),
+        "conn1".to_string(),
+        secret.to_string(),
+    )
+    .await
+    .unwrap();
+    let valid_json: serde_json::Value = serde_json::from_str(&valid_res).unwrap();
+    assert_eq!(valid_json["result"]["sanitized_text"], "hello");
+}
+
+#[tokio::test]
+async fn test_mcp_orchestrate_blocked_prompt_skips_upstream_router() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BlockingShield;
+    #[async_trait]
+    impl PiiShield for BlockingShield {
+        async fn sanitize_prompt(
+            &self,
+            _prompt: &str,
+            _session: Option<&SessionContext>,
+        ) -> Result<ScrubbingReport, SovereignError> {
+            Ok(ScrubbingReport {
+                sanitized_text: "[BLOCKED]".to_string(),
+                is_blocked: true,
+                redactions: vec![iw_core::Redaction {
+                    rule_id: "BLK-001".to_string(),
+                    action: iw_core::EnforcementAction::Block,
+                    offset: 0,
+                    length: 6,
+                    placeholder: "[BLOCKED]".to_string(),
+                    category: iw_core::PiiCategory::InternalAsset,
+                }],
+                token_map: TokenMap::new(),
+                execution_time_ms: 1,
+                potential_misses: vec![],
+            })
+        }
+        fn restore_prompt(
+            &self,
+            response: &str,
+            _map: &TokenMap,
+        ) -> Result<String, SovereignError> {
+            Ok(response.to_string())
+        }
+    }
+
+    struct CountingRouter(Arc<AtomicUsize>);
+    #[async_trait]
+    impl InferenceGateway for CountingRouter {
+        async fn route_prompt(
+            &self,
+            _prompt: &str,
+            _ctx: &[String],
+        ) -> Result<String, SovereignError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("should not be called".into())
+        }
+        async fn route_prompt_with_model(
+            &self,
+            _prompt: &str,
+            _ctx: &[String],
+            _model: Option<&str>,
+        ) -> Result<String, SovereignError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("should not be called".into())
+        }
+    }
+
+    let router_calls = Arc::new(AtomicUsize::new(0));
+    let shield = Arc::new(BlockingShield);
+    let storage = Arc::new(MockStorage);
+    let router = Arc::new(CountingRouter(router_calls.clone()));
+    let sm = LocalSessionManager::new(
+        "file::memory:?cache=shared".into(),
+        &secrecy::SecretVec::new(vec![0u8; 32]),
+    )
+    .unwrap();
+    let sem = Arc::new(Semaphore::new(4));
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "method": "mcp_orchestrate",
+        "params": { "prompt": "secret api key" },
+        "id": "blk-1"
+    });
+    let res = handle_request_internal(
+        req.to_string(),
+        shield,
+        storage,
+        router,
+        sm,
+        sem,
+        "test_user".to_string(),
+        "conn1".to_string(),
+        "test_secret".to_string(),
+    )
+    .await
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert!(
+        parsed["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[POLICY VIOLATION]"),
+        "Expected policy violation text, got: {}",
+        parsed
+    );
+    assert_eq!(parsed["result"]["policy_report"][0]["rule_id"], "BLK-001");
+    assert_eq!(
+        router_calls.load(Ordering::SeqCst),
+        0,
+        "Upstream router must NEVER be called when query_report.is_blocked == true"
+    );
 }

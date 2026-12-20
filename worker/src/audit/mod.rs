@@ -8,6 +8,7 @@ use hkdf::Hkdf;
 use hmac::Hmac;
 use iw_core::{AadCipher, Redaction, ScrubbingReport, SovereignError};
 use iw_core::{KDF_SALT_ENCRYPTION, KDF_SALT_GENESIS, KDF_SALT_INTEGRITY};
+use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{Connection, ErrorCode};
 use secrecy::{ExposeSecret, SecretVec};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,7 @@ pub struct AsyncAuditor {
     sender: mpsc::Sender<AuditMessage>,
     is_healthy: Arc<std::sync::atomic::AtomicBool>,
     db_path: String,
+    read_pool: Option<r2d2::Pool<SqliteConnectionManager>>,
 }
 
 impl AsyncAuditor {
@@ -47,6 +49,15 @@ impl AsyncAuditor {
         db_path: &str,
         pepper: SecretVec<u8>,
         remote_forwarder: Option<Arc<dyn RemoteAuditForwarder>>,
+    ) -> Result<Self, SovereignError> {
+        Self::spawn_with_pool(db_path, Arc::new(pepper), remote_forwarder, None).await
+    }
+
+    pub async fn spawn_with_pool(
+        db_path: &str,
+        pepper: Arc<SecretVec<u8>>,
+        remote_forwarder: Option<Arc<dyn RemoteAuditForwarder>>,
+        read_pool: Option<r2d2::Pool<SqliteConnectionManager>>,
     ) -> Result<Self, SovereignError> {
         let (tx, mut rx) = mpsc::channel(4096);
         let path = db_path.to_string();
@@ -544,6 +555,7 @@ impl AsyncAuditor {
             sender: tx,
             is_healthy,
             db_path: path,
+            read_pool,
         })
     }
 
@@ -575,8 +587,21 @@ impl AsyncAuditor {
     pub fn get_compliance_stats(
         &self,
     ) -> Result<(u64, u64, String, String, String), SovereignError> {
+        if let Some(ref pool) = self.read_pool {
+            let conn = pool
+                .get()
+                .map_err(|e| SovereignError::StorageError(format!("Pool error: {}", e)))?;
+            return Self::query_compliance_stats(&conn);
+        }
         let conn = Connection::open(&self.db_path)
             .map_err(|e| SovereignError::StorageError(e.to_string()))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+        Self::query_compliance_stats(&conn)
+    }
+
+    fn query_compliance_stats(
+        conn: &Connection,
+    ) -> Result<(u64, u64, String, String, String), SovereignError> {
         let mut stmt = conn.prepare("SELECT COUNT(*), SUM(CASE WHEN is_blocked = 1 THEN 1 ELSE 0 END), MIN(timestamp), MAX(timestamp) FROM audit_reports")
             .map_err(|e| SovereignError::StorageError(e.to_string()))?;
         let stats: (u64, u64, String, String) = stmt

@@ -1,10 +1,6 @@
-use aes_gcm::{
-    aead::{Aead, Payload},
-    Nonce,
-};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
-use iw_core::{EnforcementAction, GroundingShield, PiiCategory, SovereignError};
-use rand::RngCore;
+use iw_core::{AadCipher, EnforcementAction, GroundingShield, PiiCategory, SovereignError};
+use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::sync::LazyLock;
 use tracing::warn;
@@ -253,28 +249,16 @@ pub fn combine_actions(a: EnforcementAction, b: EnforcementAction) -> Enforcemen
     }
 }
 
+const GROUNDING_SHIELD_SALT: &[u8] = b"warden-v1-grounding-shield";
+
 impl GroundingShield for WardenEngine {
     fn seal_query(&self, query: &str, username: &str) -> Result<Vec<u8>, SovereignError> {
-        let mut nonce_bytes = [0u8; 12];
-        let mut rng = rand::thread_rng();
-        rng.fill_bytes(&mut nonce_bytes);
-        #[allow(deprecated)]
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        // --- SECURITY FIX (V-19): Bind encryption to username via AAD ---
-        let payload = Payload {
-            msg: query.as_bytes(),
-            aad: username.as_bytes(),
-        };
-
-        let ciphertext = self
-            .cipher
-            .encrypt(nonce, payload)
-            .map_err(|_| SovereignError::InternalError("Query sealing failed".into()))?;
-
-        let mut blob = nonce_bytes.to_vec();
-        blob.extend(ciphertext);
-        Ok(blob)
+        AadCipher::encrypt(
+            query.as_bytes(),
+            username,
+            self.pepper.expose_secret(),
+            GROUNDING_SHIELD_SALT,
+        )
     }
 
     fn unseal_query(&self, blob: &[u8], username: &str) -> Result<String, SovereignError> {
@@ -284,17 +268,13 @@ impl GroundingShield for WardenEngine {
             ));
         }
 
-        let (nonce_bytes, ciphertext) = blob.split_at(12);
-        #[allow(deprecated)]
-        let nonce = Nonce::from_slice(nonce_bytes);
-
-        // --- SECURITY FIX (V-19): Bind decryption to username via AAD ---
-        let payload = Payload {
-            msg: ciphertext,
-            aad: username.as_bytes(),
-        };
-
-        let plaintext = self.cipher.decrypt(nonce, payload).map_err(|_| {
+        let plaintext = AadCipher::decrypt(
+            blob,
+            username,
+            self.pepper.expose_secret(),
+            GROUNDING_SHIELD_SALT,
+        )
+        .map_err(|_| {
             SovereignError::UnauthorizedAccess(
                 "Query unsealing failed: AAD mismatch or tampering".into(),
             )

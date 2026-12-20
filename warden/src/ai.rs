@@ -124,6 +124,18 @@ impl OnnxNer {
     pub fn new(model_path: &Path, tokenizer_path: &Path, threshold: f64) -> Result<Self, String> {
         ensure_ort_initialized()?;
 
+        // Pin the process-global ORT Environment so ort's Linux `.fini_array`
+        // `release_env_on_exit` hook does not invoke `ReleaseEnv()` into a
+        // runtime-`dlopen`'d `libonnxruntime.so` after glibc `__cxa_atexit` has
+        // already destroyed its C++ statics (#257).
+        static PINNED_ORT_ENV: std::sync::OnceLock<std::sync::Arc<ort::environment::Environment>> =
+            std::sync::OnceLock::new();
+        if PINNED_ORT_ENV.get().is_none() {
+            if let Ok(env) = ort::environment::Environment::current() {
+                let _ = PINNED_ORT_ENV.set(env);
+            }
+        }
+
         let builder =
             Session::builder().map_err(|e| format!("Failed to create ONNX builder: {}", e))?;
         let mut builder = builder

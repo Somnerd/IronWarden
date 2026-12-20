@@ -1,128 +1,245 @@
 {
   "gateway_metrics/atomic_request_increment": {
-    "median_point_ns": 1.766199462228333,
-    "median_ci_lower_ns": 1.758477574327148,
-    "median_ci_upper_ns": 1.7710535770675844,
-    "mean_point_ns": 1.7663071818460683,
-    "mean_ci_lower_ns": 1.7591341195055064,
-    "mean_ci_upper_ns": 1.7736320547335644,
-    "std_dev_point_ns": 0.03727443995830966
+    "median_point_ns": 1.7751584134988332,
+    "median_ci_lower_ns": 1.7724775274178892,
+    "median_ci_upper_ns": 1.7806306167346497,
+    "mean_point_ns": 1.7761423803752936,
+    "mean_ci_lower_ns": 1.7714528332118564,
+    "mean_ci_upper_ns": 1.7808119326128864,
+    "std_dev_point_ns": 0.023979260500891057
   },
   "gateway_metrics/prometheus_render": {
-    "median_point_ns": 292.7757310772074,
-    "median_ci_lower_ns": 292.1706823404283,
-    "median_ci_upper_ns": 293.67700318917633,
-    "mean_point_ns": 296.4773929225018,
-    "mean_ci_lower_ns": 294.2733012051789,
-    "mean_ci_upper_ns": 299.2323670048779,
-    "std_dev_point_ns": 12.73272696298252
+    "median_point_ns": 273.65571682777386,
+    "median_ci_lower_ns": 273.46339472369004,
+    "median_ci_upper_ns": 273.7970964897006,
+    "mean_point_ns": 274.83813906969283,
+    "mean_ci_lower_ns": 274.19565519715945,
+    "mean_ci_upper_ns": 275.5899716487438,
+    "std_dev_point_ns": 3.5868962665213013
   },
   "grounding_crypto/decrypt_sanitized_query": {
-    "median_point_ns": 772.8103759165947,
-    "median_ci_lower_ns": 770.9368057282313,
-    "median_ci_upper_ns": 774.7037297969333,
-    "mean_point_ns": 775.3728019916655,
-    "mean_ci_lower_ns": 773.4674730711,
-    "mean_ci_upper_ns": 777.6114453629061,
-    "std_dev_point_ns": 10.660016289438964
+    "median_point_ns": 758.6422100641353,
+    "median_ci_lower_ns": 758.1424566768603,
+    "median_ci_upper_ns": 759.3860856269113,
+    "mean_point_ns": 759.9460606121747,
+    "mean_ci_lower_ns": 759.1796132504819,
+    "mean_ci_upper_ns": 760.7929700579704,
+    "std_dev_point_ns": 4.168663523032699
   },
   "grounding_crypto/encrypt_sanitized_query": {
-    "median_point_ns": 807.3671989425927,
-    "median_ci_lower_ns": 805.7273671096345,
-    "median_ci_upper_ns": 809.591356582988,
-    "mean_point_ns": 810.7579015130254,
-    "mean_ci_lower_ns": 808.2451258565429,
-    "mean_ci_upper_ns": 814.1757020901003,
-    "std_dev_point_ns": 15.311660412448926
+    "median_point_ns": 794.7986806885978,
+    "median_ci_lower_ns": 794.3697278098425,
+    "median_ci_upper_ns": 795.7522842326213,
+    "mean_point_ns": 805.2344923413422,
+    "mean_ci_lower_ns": 798.81382615452,
+    "mean_ci_upper_ns": 813.2351736845669,
+    "std_dev_point_ns": 37.565254673255744
+  },
+  "librarian_retrieve/common_english/50": {
+    "median_point_ns": 173875.03221153846,
+    "median_ci_lower_ns": 173509.73015873015,
+    "median_ci_upper_ns": 174357.30256410257,
+    "mean_point_ns": 174938.34834814494,
+    "mean_ci_lower_ns": 174226.42850957785,
+    "mean_ci_upper_ns": 175745.06416132345,
+    "std_dev_point_ns": 3896.3918201031024
+  },
+  "librarian_retrieve/common_english/500": {
+    "median_point_ns": 167915.54772998806,
+    "median_ci_lower_ns": 167633.40934475057,
+    "median_ci_upper_ns": 168637.18803418803,
+    "mean_point_ns": 168664.31266498155,
+    "mean_ci_lower_ns": 167975.26966511304,
+    "mean_ci_upper_ns": 169449.00851890323,
+    "std_dev_point_ns": 3792.171397091997
+  },
+  "librarian_retrieve/common_english/5000": {
+    "median_point_ns": 448001.55833333335,
+    "median_ci_lower_ns": 444956.79839080456,
+    "median_ci_upper_ns": 450500.00440171437,
+    "mean_point_ns": 448487.8409467609,
+    "mean_ci_lower_ns": 446397.5625126914,
+    "mean_ci_upper_ns": 450769.3643257878,
+    "std_dev_point_ns": 11233.626406666664
+  },
+  "librarian_retrieve/greek_accented/50": {
+    "median_point_ns": 184108.95642214495,
+    "median_ci_lower_ns": 183327.9411764706,
+    "median_ci_upper_ns": 185400.8656716418,
+    "mean_point_ns": 185244.91343021477,
+    "mean_ci_lower_ns": 184371.516567433,
+    "mean_ci_upper_ns": 186156.8364002783,
+    "std_dev_point_ns": 4555.317262161129
+  },
+  "librarian_retrieve/greek_accented/500": {
+    "median_point_ns": 154175.9480978927,
+    "median_ci_lower_ns": 153880.4004979077,
+    "median_ci_upper_ns": 154640.852724595,
+    "mean_point_ns": 155349.64137689202,
+    "mean_ci_lower_ns": 154615.37672560062,
+    "mean_ci_upper_ns": 156170.58081543184,
+    "std_dev_point_ns": 4018.3793692916047
+  },
+  "librarian_retrieve/greek_accented/5000": {
+    "median_point_ns": 217153.91266666667,
+    "median_ci_lower_ns": 216591.83656825102,
+    "median_ci_upper_ns": 217872.82268041238,
+    "mean_point_ns": 217797.46671503768,
+    "mean_ci_lower_ns": 216874.63544174412,
+    "mean_ci_upper_ns": 219002.38790483744,
+    "std_dev_point_ns": 5510.054117652202
+  },
+  "librarian_retrieve/rare_english/50": {
+    "median_point_ns": 198950.36954545457,
+    "median_ci_lower_ns": 198104.4734375,
+    "median_ci_upper_ns": 200064.31898734177,
+    "mean_point_ns": 200249.927355003,
+    "mean_ci_lower_ns": 198950.51119023943,
+    "mean_ci_upper_ns": 202090.77652582916,
+    "std_dev_point_ns": 8154.551092789158
+  },
+  "librarian_retrieve/rare_english/500": {
+    "median_point_ns": 163110.6573835647,
+    "median_ci_lower_ns": 162259.1120879121,
+    "median_ci_upper_ns": 164894.1001082251,
+    "mean_point_ns": 164823.0514879448,
+    "mean_ci_lower_ns": 164046.95077562306,
+    "mean_ci_upper_ns": 165641.34628866534,
+    "std_dev_point_ns": 4080.9342806170175
+  },
+  "librarian_retrieve/rare_english/5000": {
+    "median_point_ns": 257404.11607142858,
+    "median_ci_lower_ns": 256686.95264441113,
+    "median_ci_upper_ns": 258071.35326086957,
+    "mean_point_ns": 258006.99583469314,
+    "mean_ci_lower_ns": 257122.74723485205,
+    "mean_ci_upper_ns": 258997.12436956927,
+    "std_dev_point_ns": 4819.48539504415
   },
   "restore_prompt/aho_corasick_approach": {
-    "median_point_ns": 126043.96988284704,
-    "median_ci_lower_ns": 125613.23706896552,
-    "median_ci_upper_ns": 126496.60294117648,
-    "mean_point_ns": 127371.12132290802,
-    "mean_ci_lower_ns": 126437.93202595273,
-    "mean_ci_upper_ns": 128660.57873155447,
-    "std_dev_point_ns": 5734.972871939022
+    "median_point_ns": 117630.16641323196,
+    "median_ci_lower_ns": 117285.2279040404,
+    "median_ci_upper_ns": 118126.83098870315,
+    "mean_point_ns": 118407.39769662716,
+    "mean_ci_lower_ns": 117932.94894718037,
+    "mean_ci_upper_ns": 119061.9522663005,
+    "std_dev_point_ns": 2966.2286068163376
   },
   "restore_prompt/regex_approach": {
-    "median_point_ns": 422864.3518037518,
-    "median_ci_lower_ns": 421616.90206552704,
-    "median_ci_upper_ns": 423978.0413279133,
-    "mean_point_ns": 424055.5801953936,
-    "mean_ci_lower_ns": 422836.6485567287,
-    "mean_ci_upper_ns": 425292.5383327121,
-    "std_dev_point_ns": 6308.195769607829
+    "median_point_ns": 432727.17216117214,
+    "median_ci_lower_ns": 431041.5291310542,
+    "median_ci_upper_ns": 433734.1621621622,
+    "mean_point_ns": 440813.6364329782,
+    "mean_ci_lower_ns": 434847.6865997142,
+    "mean_ci_upper_ns": 448368.6326865937,
+    "std_dev_point_ns": 35242.250731905246
   },
   "restore_prompt_compare/aho_corasick_approach": {
-    "median_point_ns": 129339.34301674899,
-    "median_ci_lower_ns": 128270.020234375,
-    "median_ci_upper_ns": 130564.36111111111,
-    "mean_point_ns": 130829.15909431428,
-    "mean_ci_lower_ns": 129841.84297105968,
-    "mean_ci_upper_ns": 131926.76361609285,
-    "std_dev_point_ns": 5358.267729832691
+    "median_point_ns": 121479.19781144781,
+    "median_ci_lower_ns": 121283.67680576505,
+    "median_ci_upper_ns": 121717.0735042735,
+    "mean_point_ns": 121829.5537269725,
+    "mean_ci_lower_ns": 121381.2131112272,
+    "mean_ci_upper_ns": 122343.23426692857,
+    "std_dev_point_ns": 2463.1331078620306
   },
   "restore_prompt_compare/replace_approach": {
-    "median_point_ns": 7587.467168819562,
-    "median_ci_lower_ns": 7542.014483884129,
-    "median_ci_upper_ns": 7633.00301464255,
-    "mean_point_ns": 7673.489087604191,
-    "mean_ci_lower_ns": 7623.18825860854,
-    "mean_ci_upper_ns": 7730.128687129282,
-    "std_dev_point_ns": 274.3844549204471
+    "median_point_ns": 8081.050247815312,
+    "median_ci_lower_ns": 8052.6883468834685,
+    "median_ci_upper_ns": 8116.593068035943,
+    "mean_point_ns": 8257.39893777652,
+    "mean_ci_lower_ns": 8124.1229424619105,
+    "mean_ci_upper_ns": 8467.736632277796,
+    "std_dev_point_ns": 923.2580422805938
   },
   "restore_prompt_compare_all/aho_corasick_approach": {
-    "median_point_ns": 125892.55208333334,
-    "median_ci_lower_ns": 125483.63611111112,
-    "median_ci_upper_ns": 126401.30357142857,
-    "mean_point_ns": 126281.98139823785,
-    "mean_ci_lower_ns": 125911.1221416028,
-    "mean_ci_upper_ns": 126686.97534213662,
-    "std_dev_point_ns": 1981.7054925440223
+    "median_point_ns": 117413.87164750957,
+    "median_ci_lower_ns": 117184.83050847458,
+    "median_ci_upper_ns": 118149.8948047595,
+    "mean_point_ns": 117768.38610971607,
+    "mean_ci_lower_ns": 117561.49242890437,
+    "mean_ci_upper_ns": 117982.22195521231,
+    "std_dev_point_ns": 1074.6442500617343
   },
   "restore_prompt_compare_all/replace_fast_approach": {
-    "median_point_ns": 20526.104910714286,
-    "median_ci_lower_ns": 20469.280753968254,
-    "median_ci_upper_ns": 20665.32173611111,
-    "mean_point_ns": 20647.21660510606,
-    "mean_ci_lower_ns": 20561.776230683176,
-    "mean_ci_upper_ns": 20742.838136307004,
-    "std_dev_point_ns": 465.99979752363157
+    "median_point_ns": 21063.192939814813,
+    "median_ci_lower_ns": 21014.479166666668,
+    "median_ci_upper_ns": 21117.522435897437,
+    "mean_point_ns": 21221.483854637787,
+    "mean_ci_lower_ns": 21124.52656230099,
+    "mean_ci_upper_ns": 21335.019922464206,
+    "std_dev_point_ns": 543.2055055867966
+  },
+  "sanitize_prompt/clean_fast_path": {
+    "median_point_ns": 10796.498353596759,
+    "median_ci_lower_ns": 10770.272776868522,
+    "median_ci_upper_ns": 10808.253191489363,
+    "mean_point_ns": 10802.077742491874,
+    "mean_ci_lower_ns": 10777.440528050438,
+    "mean_ci_upper_ns": 10828.2828741891,
+    "std_dev_point_ns": 130.7606185674899
+  },
+  "sanitize_prompt/pii_regex_and_ner": {
+    "median_point_ns": 22949.05620155039,
+    "median_ci_lower_ns": 22903.639515091538,
+    "median_ci_upper_ns": 23014.5988372093,
+    "mean_point_ns": 23022.404012828185,
+    "mean_ci_lower_ns": 22965.20922450365,
+    "mean_ci_upper_ns": 23083.849106312082,
+    "std_dev_point_ns": 304.96960730813623
   },
   "shadow_ner_analyze": {
-    "median_point_ns": 1012.9506354065597,
-    "median_ci_lower_ns": 1005.3561496083897,
-    "median_ci_upper_ns": 1027.7954879482656,
-    "mean_point_ns": 1049.3551284681898,
-    "mean_ci_lower_ns": 1034.0694080284704,
-    "mean_ci_upper_ns": 1066.7286983852869,
-    "std_dev_point_ns": 83.12052479639037
+    "median_point_ns": 6575.082142442198,
+    "median_ci_lower_ns": 6571.04612745429,
+    "median_ci_upper_ns": 6580.044180350177,
+    "mean_point_ns": 6581.390660578494,
+    "mean_ci_lower_ns": 6572.959560253747,
+    "mean_ci_upper_ns": 6590.429988718388,
+    "std_dev_point_ns": 44.54904830020726
+  },
+  "shadow_ner_is_valid_name_span_large_doc": {
+    "median_point_ns": 785491.9550940439,
+    "median_ci_lower_ns": 784625.6435185185,
+    "median_ci_upper_ns": 787453.56,
+    "mean_point_ns": 790609.5753161453,
+    "mean_ci_lower_ns": 788465.2534950553,
+    "mean_ci_upper_ns": 793073.271438225,
+    "std_dev_point_ns": 11853.190871794985
   },
   "streaming_rehydration/rehydrate_chunk_with_complete_tokens": {
-    "median_point_ns": 579.4374323297386,
-    "median_ci_lower_ns": 578.1977527946993,
-    "median_ci_upper_ns": 580.4396642757522,
-    "mean_point_ns": 582.3776265312493,
-    "mean_ci_lower_ns": 579.5660259345133,
-    "mean_ci_upper_ns": 586.2628782374921,
-    "std_dev_point_ns": 17.41165240053113
+    "median_point_ns": 199.42162399736293,
+    "median_ci_lower_ns": 199.15109091653363,
+    "median_ci_upper_ns": 199.6987185947736,
+    "mean_point_ns": 199.65012616247077,
+    "mean_ci_lower_ns": 199.1136640955421,
+    "mean_ci_upper_ns": 200.217801090573,
+    "std_dev_point_ns": 2.8257504146673247
   },
   "streaming_rehydration/rehydrate_chunk_without_tokens": {
-    "median_point_ns": 503.1669131329427,
-    "median_ci_lower_ns": 502.2655499475776,
-    "median_ci_upper_ns": 503.9446760783166,
-    "mean_point_ns": 504.77566467143015,
-    "mean_ci_lower_ns": 503.324373333435,
-    "mean_ci_upper_ns": 506.9101815482178,
-    "std_dev_point_ns": 9.446502827293799
+    "median_point_ns": 163.3328185221732,
+    "median_ci_lower_ns": 163.2172929896295,
+    "median_ci_upper_ns": 163.5171186440678,
+    "mean_point_ns": 164.49145221336454,
+    "mean_ci_lower_ns": 163.97241946047833,
+    "mean_ci_upper_ns": 165.08459867719023,
+    "std_dev_point_ns": 2.850210526778004
   },
   "streaming_rehydration/rehydrate_split_tokens_across_chunks": {
-    "median_point_ns": 821.8096816804996,
-    "median_ci_lower_ns": 820.1562094710646,
-    "median_ci_upper_ns": 823.1474536208008,
-    "mean_point_ns": 823.2502015350598,
-    "mean_ci_lower_ns": 821.5302975743203,
-    "mean_ci_upper_ns": 825.1221029975687,
-    "std_dev_point_ns": 9.211572812300679
+    "median_point_ns": 321.73523426938186,
+    "median_ci_lower_ns": 321.4958742022963,
+    "median_ci_upper_ns": 321.95978132097935,
+    "mean_point_ns": 329.4356087701536,
+    "mean_ci_lower_ns": 323.53258750125855,
+    "mean_ci_upper_ns": 337.28596758833527,
+    "std_dev_point_ns": 35.86314267591832
+  },
+  "streaming_rehydration/stream_sse_bytes_openai_20_chunks": {
+    "median_point_ns": 22212.39415792541,
+    "median_ci_lower_ns": 22198.2399577167,
+    "median_ci_upper_ns": 22232.482290900924,
+    "mean_point_ns": 22241.146209700022,
+    "mean_ci_lower_ns": 22217.735629629642,
+    "mean_ci_upper_ns": 22267.630454142698,
+    "std_dev_point_ns": 127.16991517680385
   }
 }

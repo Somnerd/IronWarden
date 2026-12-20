@@ -15,6 +15,9 @@ pub struct GlobalConfig {
     #[serde(default = "default_openai_base_url")]
     pub openai_base_url: String,
 
+    #[serde(default = "default_openai_model")]
+    pub openai_model: String,
+
     pub warden_pepper: Option<Vec<u8>>,
 
     #[serde(default = "default_warden_manifest_path")]
@@ -50,33 +53,38 @@ pub struct GlobalConfig {
     pub redis_url: Option<String>,
 }
 
-fn default_deployment_tier() -> String {
-    "standalone".to_string()
+macro_rules! string_defaults {
+    ($( $fn_name:ident => $val:expr ),* $(,)?) => {
+        $(
+            fn $fn_name() -> String {
+                $val.to_string()
+            }
+        )*
+    };
 }
 
-fn default_warden_mode() -> String {
-    "hybrid".to_string()
+string_defaults! {
+    default_deployment_tier => "standalone",
+    default_warden_mode => "hybrid",
+    default_openai_base_url => "https://api.openai.com/v1/chat/completions",
+    default_openai_model => "gpt-4",
+    default_warden_manifest_path => "config/manifest.yaml",
+    default_audit_db_path => "audit.db",
+    default_knowledge_path => "data/knowledge",
+    default_bridge_port => "14141",
+    default_bridge_addr => "0.0.0.0",
 }
+
 fn default_openai_api_key() -> SecretString {
     SecretString::new("ollama".to_string())
 }
-fn default_openai_base_url() -> String {
-    "https://api.openai.com/v1/chat/completions".to_string()
+
+fn env_first(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| std::env::var(k).ok())
 }
-fn default_warden_manifest_path() -> String {
-    "config/manifest.yaml".to_string()
-}
-fn default_audit_db_path() -> String {
-    "audit.db".to_string()
-}
-fn default_knowledge_path() -> String {
-    "data/knowledge".to_string()
-}
-fn default_bridge_port() -> String {
-    "14141".to_string()
-}
-fn default_bridge_addr() -> String {
-    "0.0.0.0".to_string()
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
 impl Default for GlobalConfig {
@@ -85,6 +93,7 @@ impl Default for GlobalConfig {
             warden_mode: default_warden_mode(),
             openai_api_key: default_openai_api_key(),
             openai_base_url: default_openai_base_url(),
+            openai_model: default_openai_model(),
             warden_pepper: None,
             warden_manifest_path: default_warden_manifest_path(),
             audit_db_path: default_audit_db_path(),
@@ -175,64 +184,50 @@ impl GlobalConfig {
         }
 
         // Environment overrides
-        if let Ok(v) = std::env::var("WARDEN_MODE") {
-            config.warden_mode = v;
+        macro_rules! apply_env_override {
+            (opt $keys:expr => $target:expr) => {
+                if let Some(v) = env_first($keys) {
+                    $target = Some(v);
+                }
+            };
+            (non_empty $key:expr => $target:expr) => {
+                if let Some(v) = env_non_empty($key) {
+                    $target = Some(v);
+                }
+            };
+            ($keys:expr => $target:expr) => {
+                if let Some(v) = env_first($keys) {
+                    $target = v;
+                }
+            };
         }
-        if let Ok(v) = std::env::var("OPENAI_API_KEY") {
+
+        apply_env_override!(&["WARDEN_MODE"] => config.warden_mode);
+        if let Some(v) = env_first(&["OPENAI_API_KEY"]) {
             config.openai_api_key = SecretString::new(v);
         }
-        if let Ok(v) = std::env::var("OPENAI_BASE_URL")
-            .or_else(|_| std::env::var("UPSTREAM_LLM"))
-            .or_else(|_| std::env::var("UPSTREAM_OPENAI_URL"))
-        {
-            config.openai_base_url = v;
-        }
-        if let Ok(v) = std::env::var("WARDEN_PEPPER") {
+        apply_env_override!(&["OPENAI_BASE_URL", "UPSTREAM_LLM", "UPSTREAM_OPENAI_URL"] => config.openai_base_url);
+        apply_env_override!(&["OPENAI_MODEL", "WARDEN_LLM_MODEL"] => config.openai_model);
+        if let Some(v) = env_first(&["WARDEN_PEPPER"]) {
             config.warden_pepper = Some(v.into_bytes());
         }
-        if let Ok(v) = std::env::var("WARDEN_MANIFEST_PATH") {
-            config.warden_manifest_path = v;
-        }
-        if let Ok(v) = std::env::var("AUDIT_DB_PATH") {
-            config.audit_db_path = v;
-        }
-        if let Ok(v) = std::env::var("KNOWLEDGE_PATH") {
-            config.knowledge_path = v;
-        }
-        if let Ok(v) = std::env::var("REMOTE_AUDIT_ENDPOINT") {
-            config.remote_audit_endpoint = Some(v);
-        }
-        if let Ok(v) = std::env::var("REMOTE_AUDIT_TOKEN") {
-            config.remote_audit_token = Some(v);
-        }
-        if let Ok(v) = std::env::var("JWT_PUBLIC_KEY") {
+        apply_env_override!(&["WARDEN_MANIFEST_PATH"] => config.warden_manifest_path);
+        apply_env_override!(&["AUDIT_DB_PATH"] => config.audit_db_path);
+        apply_env_override!(&["KNOWLEDGE_PATH"] => config.knowledge_path);
+        apply_env_override!(opt &["REMOTE_AUDIT_ENDPOINT"] => config.remote_audit_endpoint);
+        apply_env_override!(opt &["REMOTE_AUDIT_TOKEN"] => config.remote_audit_token);
+        if let Some(v) = env_first(&["JWT_PUBLIC_KEY"]) {
             config.jwt_public_key = Some(v.into_bytes());
         }
-        if let Ok(v) = std::env::var("BRIDGE_PORT").or_else(|_| std::env::var("PORT")) {
-            config.bridge_port = v;
-        }
-        if let Ok(v) = std::env::var("BRIDGE_ADDR") {
-            config.bridge_addr = v;
-        }
-        if let Ok(v) = std::env::var("WARDEN_JWT_AUDIENCE") {
-            config.warden_jwt_audience = Some(v);
-        }
-        if let Ok(v) = std::env::var("WARDEN_JWT_ISSUER") {
-            config.warden_jwt_issuer = Some(v);
-        }
-        if let Ok(v) = std::env::var("DEPLOYMENT_TIER") {
+        apply_env_override!(&["BRIDGE_PORT", "PORT"] => config.bridge_port);
+        apply_env_override!(&["BRIDGE_ADDR"] => config.bridge_addr);
+        apply_env_override!(opt &["WARDEN_JWT_AUDIENCE"] => config.warden_jwt_audience);
+        apply_env_override!(opt &["WARDEN_JWT_ISSUER"] => config.warden_jwt_issuer);
+        if let Some(v) = env_first(&["DEPLOYMENT_TIER"]) {
             config.deployment_tier = v.to_lowercase();
         }
-        if let Ok(v) = std::env::var("DATABASE_URL") {
-            if !v.trim().is_empty() {
-                config.database_url = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("REDIS_URL") {
-            if !v.trim().is_empty() {
-                config.redis_url = Some(v);
-            }
-        }
+        apply_env_override!(non_empty "DATABASE_URL" => config.database_url);
+        apply_env_override!(non_empty "REDIS_URL" => config.redis_url);
 
         let tier = config.deployment_tier.trim().to_lowercase();
         if tier != "standalone" && tier != "enterprise_ha" && tier != "clustered" {

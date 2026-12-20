@@ -28,6 +28,109 @@ pub fn get_proxy_http_client(resolved_addr: Option<(&str, SocketAddr)>) -> reqwe
     builder.build().unwrap_or_default()
 }
 
+fn resolve_pinned_client(
+    state: &BridgeState,
+    target_url: &str,
+    resolved_addr: Option<SocketAddr>,
+) -> reqwest::Client {
+    let host_for_pin = reqwest::Url::parse(target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()));
+    let pin_arg = match (&host_for_pin, resolved_addr) {
+        (Some(h), Some(addr)) => Some((h.as_str(), addr)),
+        _ => None,
+    };
+    state.proxy_http_client(pin_arg)
+}
+
+enum UpstreamAuth<'a> {
+    Bearer(&'a str),
+    Anthropic { api_key: &'a str, version: &'a str },
+}
+
+async fn execute_upstream_post<T: serde::Serialize + ?Sized>(
+    state: &BridgeState,
+    target_url: &str,
+    resolved_addr: Option<SocketAddr>,
+    auth: UpstreamAuth<'_>,
+    payload: &T,
+) -> Result<reqwest::Response, Box<axum::response::Response>> {
+    let client = resolve_pinned_client(state, target_url, resolved_addr);
+    let mut req = client.post(target_url);
+    req = match auth {
+        UpstreamAuth::Bearer(key) => req.bearer_auth(key),
+        UpstreamAuth::Anthropic { api_key, version } => req
+            .header("x-api-key", api_key)
+            .header("anthropic-version", version)
+            .header("Content-Type", "application/json"),
+    };
+
+    let upstream_resp = match req.json(payload).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(Box::new(
+                map_error(SovereignError::GatewayTimeout(format!(
+                    "Upstream unreachable: {}",
+                    e
+                )))
+                .into_response(),
+            ));
+        }
+    };
+
+    if !upstream_resp.status().is_success() {
+        let status = upstream_resp.status();
+        let body = upstream_resp.text().await.unwrap_or_default();
+        tracing::error!("Upstream returned {}: {}", status, body);
+        return Err(Box::new((StatusCode::BAD_GATEWAY, body).into_response()));
+    }
+
+    Ok(upstream_resp)
+}
+
+async fn finalize_proxy_response<F>(
+    state: &Arc<BridgeState>,
+    auth: &AuthenticatedUser,
+    combined_token_map: &TokenMap,
+    upstream_resp: reqwest::Response,
+    is_stream: bool,
+    rehydrate_json: F,
+) -> axum::response::Response
+where
+    F: FnOnce(&dyn iw_core::PiiShield, &TokenMap, &mut serde_json::Value),
+{
+    let mut full_token_map: TokenMap = auth
+        .session
+        .token_to_pii
+        .iter()
+        .map(|r| (r.key().clone(), r.value().clone()))
+        .collect();
+    merge_token_map(&mut full_token_map, combined_token_map);
+
+    let _ = state
+        .session_manager
+        .save_session(&auth.username, &auth.session)
+        .await;
+
+    if is_stream {
+        return crate::sse_proxy::stream_proxy_response(upstream_resp, full_token_map).await;
+    }
+
+    let mut res_json: serde_json::Value = match upstream_resp.json().await {
+        Ok(j) => j,
+        Err(e) => {
+            return map_error(SovereignError::UpstreamError(format!(
+                "Failed to parse upstream JSON: {}",
+                e
+            )))
+            .into_response();
+        }
+    };
+
+    rehydrate_json(state.shield.as_ref(), &full_token_map, &mut res_json);
+    (StatusCode::OK, Json(res_json)).into_response()
+}
+
 pub(crate) async fn process_and_audit_text(
     state: &Arc<BridgeState>,
     auth: &AuthenticatedUser,
@@ -226,13 +329,11 @@ pub async fn handle_openai_chat_completions(
         .requests_chat_completions
         .fetch_add(1, Ordering::Relaxed);
 
-    // 1. Authenticate
     let auth = match authenticate(&headers, &state.jwt_public_key, &state.session_manager).await {
         Ok(a) => a,
         Err((status, msg)) => return (status, msg).into_response(),
     };
 
-    // 2. Pre-flight scrub all messages (both string and structured array content blocks)
     let mut combined_token_map = TokenMap::new();
     for msg in payload.messages.iter_mut() {
         let is_user = msg.role.eq_ignore_ascii_case("user");
@@ -249,7 +350,6 @@ pub async fn handle_openai_chat_completions(
         }
     }
 
-    // 3. Resolve target
     let (target_url, resolved_addr) = match resolve_upstream_url(&headers, &payload.model).await {
         Ok(url) => url,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -257,101 +357,49 @@ pub async fn handle_openai_chat_completions(
     let api_key = resolve_upstream_key(&headers);
     let is_stream = payload.stream.unwrap_or(false);
 
-    // 4. Build client with SocketAddr pinning (DNS rebinding TOCTOU defense)
-    let host_for_pin = reqwest::Url::parse(&target_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let pin_arg = match (&host_for_pin, resolved_addr) {
-        (Some(h), Some(addr)) => Some((h.as_str(), addr)),
-        _ => None,
-    };
-    let client = get_proxy_http_client(pin_arg);
-
-    // 5. Forward scrubbed request
-    let upstream_resp = match client
-        .post(&target_url)
-        .bearer_auth(&api_key)
-        .json(&payload)
-        .send()
-        .await
+    let upstream_resp = match execute_upstream_post(
+        &state,
+        &target_url,
+        resolved_addr,
+        UpstreamAuth::Bearer(&api_key),
+        &payload,
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return map_error(SovereignError::GatewayTimeout(format!(
-                "Upstream unreachable: {}",
-                e
-            )))
-            .into_response()
-        }
+        Err(resp) => return *resp,
     };
 
-    if !upstream_resp.status().is_success() {
-        let status = upstream_resp.status();
-        let body = upstream_resp.text().await.unwrap_or_default();
-        tracing::error!("Upstream returned {}: {}", status, body);
-        return (StatusCode::BAD_GATEWAY, body).into_response();
-    }
-
-    let mut full_token_map: TokenMap = auth
-        .session
-        .token_to_pii
-        .iter()
-        .map(|r| (r.key().clone(), r.value().clone()))
-        .collect();
-    merge_token_map(&mut full_token_map, &combined_token_map);
-
-    let _ = state
-        .session_manager
-        .save_session(&auth.username, &auth.session)
-        .await;
-
-    // 6. Streaming path — hand off to SSE engine
-    if is_stream {
-        return crate::sse_proxy::stream_proxy_response(upstream_resp, full_token_map).await;
-    }
-
-    // 7. Non-streaming — parse and re-hydrate
-    let mut res_json: serde_json::Value = match upstream_resp.json().await {
-        Ok(j) => j,
-        Err(e) => {
-            return map_error(SovereignError::UpstreamError(format!(
-                "Failed to parse upstream JSON: {}",
-                e
-            )))
-            .into_response()
-        }
-    };
-
-    if let Some(choices) = res_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices.iter_mut() {
-            if let Some(content) = choice.pointer_mut("/message/content") {
-                restore_string_slot(state.shield.as_ref(), &full_token_map, content);
-            }
-            if let Some(reasoning) = choice.pointer_mut("/message/reasoning_content") {
-                restore_string_slot(state.shield.as_ref(), &full_token_map, reasoning);
-            }
-            if let Some(tool_calls) = choice
-                .pointer_mut("/message/tool_calls")
-                .and_then(|tc| tc.as_array_mut())
-            {
-                for tc in tool_calls.iter_mut() {
-                    if let Some(args) = tc.pointer_mut("/function/arguments") {
-                        restore_json_encoded_string_slot(
-                            state.shield.as_ref(),
-                            &full_token_map,
-                            args,
-                        );
+    finalize_proxy_response(
+        &state,
+        &auth,
+        &combined_token_map,
+        upstream_resp,
+        is_stream,
+        |shield, token_map, res_json| {
+            if let Some(choices) = res_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
+                for choice in choices.iter_mut() {
+                    if let Some(content) = choice.pointer_mut("/message/content") {
+                        restore_string_slot(shield, token_map, content);
+                    }
+                    if let Some(reasoning) = choice.pointer_mut("/message/reasoning_content") {
+                        restore_string_slot(shield, token_map, reasoning);
+                    }
+                    if let Some(tool_calls) = choice
+                        .pointer_mut("/message/tool_calls")
+                        .and_then(|tc| tc.as_array_mut())
+                    {
+                        for tc in tool_calls.iter_mut() {
+                            if let Some(args) = tc.pointer_mut("/function/arguments") {
+                                restore_json_encoded_string_slot(shield, token_map, args);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-
-    let _ = state
-        .session_manager
-        .save_session(&auth.username, &auth.session)
-        .await;
-    (StatusCode::OK, Json(res_json)).into_response()
+        },
+    )
+    .await
 }
 
 pub async fn handle_openai_legacy_completions(
@@ -363,12 +411,12 @@ pub async fn handle_openai_legacy_completions(
         .metrics
         .requests_completions
         .fetch_add(1, Ordering::Relaxed);
+
     let auth = match authenticate(&headers, &state.jwt_public_key, &state.session_manager).await {
         Ok(a) => a,
         Err((status, msg)) => return (status, msg).into_response(),
     };
 
-    // 2. Pre-flight scrub prompts (string or array)
     let mut combined_token_map = TokenMap::new();
     if let Err((status, msg_err)) = process_and_audit_content_value(
         &state,
@@ -389,56 +437,38 @@ pub async fn handle_openai_legacy_completions(
         };
     let target_url = target_url_base.replace("/chat/completions", "/completions");
     let api_key = resolve_upstream_key(&headers);
+    let is_stream = payload.stream.unwrap_or(false);
 
-    let host_for_pin = reqwest::Url::parse(&target_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let pin_arg = match (&host_for_pin, resolved_addr) {
-        (Some(h), Some(addr)) => Some((h.as_str(), addr)),
-        _ => None,
-    };
-    let client = get_proxy_http_client(pin_arg);
-    let upstream_resp = match client
-        .post(&target_url)
-        .bearer_auth(&api_key)
-        .json(&payload)
-        .send()
-        .await
+    let upstream_resp = match execute_upstream_post(
+        &state,
+        &target_url,
+        resolved_addr,
+        UpstreamAuth::Bearer(&api_key),
+        &payload,
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => return map_error(SovereignError::GatewayTimeout(e.to_string())).into_response(),
+        Err(resp) => return *resp,
     };
 
-    let mut res_json: serde_json::Value = match upstream_resp.json().await {
-        Ok(j) => j,
-        Err(e) => return map_error(SovereignError::UpstreamError(e.to_string())).into_response(),
-    };
-
-    let mut full_token_map: TokenMap = auth
-        .session
-        .token_to_pii
-        .iter()
-        .map(|r| (r.key().clone(), r.value().clone()))
-        .collect();
-    merge_token_map(&mut full_token_map, &combined_token_map);
-
-    if let Some(choices) = res_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices.iter_mut() {
-            if let Some(text_val) = choice.get_mut("text") {
-                if let Some(text) = text_val.as_str() {
-                    if let Ok(restored) = state.shield.restore_prompt(text, &full_token_map) {
-                        *text_val = serde_json::Value::String(restored);
+    finalize_proxy_response(
+        &state,
+        &auth,
+        &combined_token_map,
+        upstream_resp,
+        is_stream,
+        |shield, token_map, res_json| {
+            if let Some(choices) = res_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
+                for choice in choices.iter_mut() {
+                    if let Some(text_val) = choice.get_mut("text") {
+                        restore_string_slot(shield, token_map, text_val);
                     }
                 }
             }
-        }
-    }
-
-    let _ = state
-        .session_manager
-        .save_session(&auth.username, &auth.session)
-        .await;
-    (StatusCode::OK, Json(res_json)).into_response()
+        },
+    )
+    .await
 }
 
 pub async fn handle_openai_models(
@@ -450,7 +480,6 @@ pub async fn handle_openai_models(
         .requests_models
         .fetch_add(1, Ordering::Relaxed);
 
-    // SECURITY: Authenticate request to prevent unauthenticated upstream quota drain
     if let Err((status, msg)) =
         authenticate(&headers, &state.jwt_public_key, &state.session_manager).await
     {
@@ -471,14 +500,7 @@ pub async fn handle_openai_models(
         format!("{}/models", trimmed.trim_end_matches('/'))
     };
     let api_key = resolve_upstream_key(&headers);
-    let host_for_pin = reqwest::Url::parse(&models_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let pin_arg = match (&host_for_pin, resolved_addr) {
-        (Some(h), Some(addr)) => Some((h.as_str(), addr)),
-        _ => None,
-    };
-    let client = get_proxy_http_client(pin_arg);
+    let client = resolve_pinned_client(&state, &models_url, resolved_addr);
     match client.get(&models_url).bearer_auth(&api_key).send().await {
         Ok(resp) => {
             let body = resp.text().await.unwrap_or_default();
@@ -497,14 +519,13 @@ pub async fn handle_anthropic_messages(
         .metrics
         .requests_messages
         .fetch_add(1, Ordering::Relaxed);
+
     let auth = match authenticate(&headers, &state.jwt_public_key, &state.session_manager).await {
         Ok(a) => a,
         Err((status, msg)) => return (status, msg).into_response(),
     };
 
     let mut combined_token_map = TokenMap::new();
-
-    // Sanitize system prompt (injection check disabled for system prompt)
     if let Some(ref system) = payload.system.clone() {
         let sanitized =
             match process_and_audit_text(&state, &auth, system, &mut combined_token_map, false)
@@ -516,7 +537,6 @@ pub async fn handle_anthropic_messages(
         payload.system = Some(sanitized);
     }
 
-    // Sanitize messages — support both string and content-block array formats
     for msg in payload.messages.iter_mut() {
         let is_user = msg.role.eq_ignore_ascii_case("user");
         if let Err((status, msg_err)) = process_and_audit_content_value(
@@ -561,72 +581,43 @@ pub async fn handle_anthropic_messages(
         .unwrap_or("2023-06-01");
     let is_stream = payload.stream.unwrap_or(false);
 
-    let host_for_pin = reqwest::Url::parse(&target_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_string()));
-    let pin_arg = match (&host_for_pin, resolved_addr) {
-        (Some(h), Some(addr)) => Some((h.as_str(), addr)),
-        _ => None,
-    };
-    let client = get_proxy_http_client(pin_arg);
-    let upstream_resp = match client
-        .post(&target_url)
-        .header("x-api-key", &api_key)
-        .header("anthropic-version", anthropic_version)
-        .header("Content-Type", "application/json")
-        .json(&payload)
-        .send()
-        .await
+    let upstream_resp = match execute_upstream_post(
+        &state,
+        &target_url,
+        resolved_addr,
+        UpstreamAuth::Anthropic {
+            api_key: &api_key,
+            version: anthropic_version,
+        },
+        &payload,
+    )
+    .await
     {
         Ok(r) => r,
-        Err(e) => return map_error(SovereignError::GatewayTimeout(e.to_string())).into_response(),
+        Err(resp) => return *resp,
     };
 
-    if !upstream_resp.status().is_success() {
-        let body = upstream_resp.text().await.unwrap_or_default();
-        return (StatusCode::BAD_GATEWAY, body).into_response();
-    }
-
-    let mut full_token_map: TokenMap = auth
-        .session
-        .token_to_pii
-        .iter()
-        .map(|r| (r.key().clone(), r.value().clone()))
-        .collect();
-    merge_token_map(&mut full_token_map, &combined_token_map);
-
-    let _ = state
-        .session_manager
-        .save_session(&auth.username, &auth.session)
-        .await;
-
-    if is_stream {
-        return crate::sse_proxy::stream_proxy_response(upstream_resp, full_token_map).await;
-    }
-
-    let mut res_json: serde_json::Value = match upstream_resp.json().await {
-        Ok(j) => j,
-        Err(e) => return map_error(SovereignError::UpstreamError(e.to_string())).into_response(),
-    };
-
-    // Re-hydrate Anthropic response content blocks
-    if let Some(blocks) = res_json.get_mut("content").and_then(|c| c.as_array_mut()) {
-        for block in blocks.iter_mut() {
-            if let Some(text_val) = block.get_mut("text") {
-                restore_string_slot(state.shield.as_ref(), &full_token_map, text_val);
+    finalize_proxy_response(
+        &state,
+        &auth,
+        &combined_token_map,
+        upstream_resp,
+        is_stream,
+        |shield, token_map, res_json| {
+            if let Some(blocks) = res_json.get_mut("content").and_then(|c| c.as_array_mut()) {
+                for block in blocks.iter_mut() {
+                    if let Some(text_val) = block.get_mut("text") {
+                        restore_string_slot(shield, token_map, text_val);
+                    }
+                    if let Some(thinking_val) = block.get_mut("thinking") {
+                        restore_string_slot(shield, token_map, thinking_val);
+                    }
+                    if let Some(input_val) = block.get_mut("input") {
+                        restore_json_strings_recursive(shield, token_map, input_val);
+                    }
+                }
             }
-            if let Some(thinking_val) = block.get_mut("thinking") {
-                restore_string_slot(state.shield.as_ref(), &full_token_map, thinking_val);
-            }
-            if let Some(input_val) = block.get_mut("input") {
-                restore_json_strings_recursive(state.shield.as_ref(), &full_token_map, input_val);
-            }
-        }
-    }
-
-    let _ = state
-        .session_manager
-        .save_session(&auth.username, &auth.session)
-        .await;
-    (StatusCode::OK, Json(res_json)).into_response()
+        },
+    )
+    .await
 }

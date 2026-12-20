@@ -198,6 +198,55 @@ mod grounding_tests {
     }
 
     #[tokio::test]
+    async fn test_grounding_moka_cache_fallback_to_sqlite() {
+        let db_path = std::env::temp_dir()
+            .join(format!("sb_test_moka_{}.db", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let kb_path = std::env::temp_dir()
+            .join(format!("kb_test_moka_{}", uuid::Uuid::new_v4()))
+            .to_string_lossy()
+            .to_string();
+        let pepper = SecretVec::from(vec![0u8; 32]);
+        let queue = GroundingQueue::new(db_path.clone(), &pepper, None, None).unwrap();
+        let librarian =
+            std::sync::Arc::new(iw_worker::LocalLibrarian::new(&kb_path).await.unwrap());
+        librarian
+            .add_document("Retention policy requires 30 day purge.", "userA")
+            .await
+            .unwrap();
+
+        let job_id = queue
+            .enqueue(
+                "retention policy".into(),
+                HashMap::new(),
+                "th_moka".into(),
+                "userA".into(),
+            )
+            .await
+            .unwrap();
+        queue.process_next_job(librarian).await.unwrap();
+
+        assert_eq!(queue.cached_result_count(), 1);
+        let cached = queue.get_result(&job_id, "userA", false).await.unwrap();
+        assert!(cached.as_deref().unwrap_or("").contains("30 day purge"));
+
+        // Wait briefly for background writer to flush DB update, then evict from Moka cache
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        queue.invalidate_cached_result(&job_id);
+        assert_eq!(queue.cached_result_count(), 0);
+
+        // Cache miss must fall back cleanly to SQLite and decrypt identically
+        let reloaded = queue.get_result(&job_id, "userA", false).await.unwrap();
+        assert_eq!(reloaded, cached);
+
+        fs::remove_file(&db_path).ok();
+        fs::remove_file(format!("{}-wal", db_path)).ok();
+        fs::remove_file(format!("{}-shm", db_path)).ok();
+        fs::remove_dir_all(&kb_path).ok();
+    }
+
+    #[tokio::test]
     async fn test_session_manager_idle_ttl_eviction() {
         let db_path = std::env::temp_dir()
             .join(format!("session_test_eviction_{}.db", uuid::Uuid::new_v4()))
@@ -1430,43 +1479,35 @@ mod storage_tests {
             .await
             .unwrap();
 
-        // Ensure tables exist for testing purge (normally created by initialization)
-        storage
-            .conn
-            .call(|conn| {
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS search_jobs (id TEXT, username TEXT)",
-                    [],
-                )?;
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS threads (id TEXT, username TEXT)",
-                    [],
-                )?;
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS sessions (id TEXT, username TEXT)",
-                    [],
-                )?;
-
-                conn.execute(
-                    "INSERT INTO search_jobs (id, username) VALUES ('job1', 'userA')",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT INTO search_jobs (id, username) VALUES ('job2', 'userB')",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT INTO threads (id, username) VALUES ('th1', 'userA')",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT INTO sessions (id, username) VALUES ('s1', 'userA')",
-                    [],
-                )?;
-                Ok::<(), rusqlite::Error>(())
-            })
-            .await
+        // Ensure threads table exists and seed records across all user tables
+        {
+            let conn = storage.pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS threads (id TEXT, username TEXT)",
+                [],
+            )
             .unwrap();
+            conn.execute(
+                "INSERT INTO search_jobs (id, username) VALUES ('job1', 'userA')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO search_jobs (id, username) VALUES ('job2', 'userB')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, username) VALUES ('th1', 'userA')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (username, session_data) VALUES ('userA', 's1')",
+                [],
+            )
+            .unwrap();
+        }
 
         // Mock document in librarian
         storage
@@ -1484,41 +1525,44 @@ mod storage_tests {
         storage.purge_user_data("userA").await.unwrap();
 
         // Verify DB records
-        storage
-            .conn
-            .call(|conn| {
-                let count_jobs: i64 = conn.query_row(
+        {
+            let conn = storage.pool.get().unwrap();
+            let count_jobs: i64 = conn
+                .query_row(
                     "SELECT COUNT(*) FROM search_jobs WHERE username = 'userA'",
                     [],
                     |r| r.get(0),
-                )?;
-                assert_eq!(count_jobs, 0, "Jobs for userA should be deleted");
+                )
+                .unwrap();
+            assert_eq!(count_jobs, 0, "Jobs for userA should be deleted");
 
-                let count_jobs_b: i64 = conn.query_row(
+            let count_jobs_b: i64 = conn
+                .query_row(
                     "SELECT COUNT(*) FROM search_jobs WHERE username = 'userB'",
                     [],
                     |r| r.get(0),
-                )?;
-                assert_eq!(count_jobs_b, 1, "Jobs for userB should remain");
+                )
+                .unwrap();
+            assert_eq!(count_jobs_b, 1, "Jobs for userB should remain");
 
-                let count_threads: i64 = conn.query_row(
+            let count_threads: i64 = conn
+                .query_row(
                     "SELECT COUNT(*) FROM threads WHERE username = 'userA'",
                     [],
                     |r| r.get(0),
-                )?;
-                assert_eq!(count_threads, 0, "Threads for userA should be deleted");
+                )
+                .unwrap();
+            assert_eq!(count_threads, 0, "Threads for userA should be deleted");
 
-                let count_sessions: i64 = conn.query_row(
+            let count_sessions: i64 = conn
+                .query_row(
                     "SELECT COUNT(*) FROM sessions WHERE username = 'userA'",
                     [],
                     |r| r.get(0),
-                )?;
-                assert_eq!(count_sessions, 0, "Sessions for userA should be deleted");
-
-                Ok::<(), rusqlite::Error>(())
-            })
-            .await
-            .unwrap();
+                )
+                .unwrap();
+            assert_eq!(count_sessions, 0, "Sessions for userA should be deleted");
+        }
 
         // Verify Librarian
         let docs_a = storage
@@ -2314,5 +2358,545 @@ mod librarian_tests {
         );
 
         fs::remove_dir_all(&kb_path).ok();
+    }
+}
+
+#[cfg(test)]
+mod worker_coverage_tests {
+    use async_trait::async_trait;
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use iw_core::{
+        EnforcementAction, InferenceGateway, PiiCategory, Redaction, ScrubbingReport,
+        SovereignError, TokenMap,
+    };
+    use iw_worker::audit::{AsyncAuditor, HttpAuditForwarder, RemoteAuditForwarder};
+    use iw_worker::grounding::GroundingQueue;
+    use iw_worker::ocr::{OcrProvider, OcrWorker};
+    use iw_worker::router::OpenAIGateway;
+    use iw_worker::storage::WorkerStorage;
+    use iw_worker::TEST_ENV_MUTEX;
+    use secrecy::{SecretString, SecretVec};
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Mutex as AsyncMutex;
+    use zip::write::SimpleFileOptions;
+
+    #[tokio::test]
+    async fn test_ocr_worker_extracts_docx_xml_and_falls_back_on_malformed_inputs() {
+        struct CountingFallbackOcr(Arc<AtomicUsize>);
+        #[async_trait]
+        impl OcrProvider for CountingFallbackOcr {
+            async fn extract_text(
+                &self,
+                _data: &[u8],
+                _mime_type: &str,
+            ) -> Result<String, SovereignError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("MOCK_FALLBACK".to_string())
+            }
+        }
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let worker = OcrWorker::new(Box::new(CountingFallbackOcr(fallback_calls.clone())));
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file("word/document.xml", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(
+                br#"<w:document><w:body><w:p><w:r><w:t>Patient Nikolas</w:t></w:r><w:r><w:t>AMKA 01019012345</w:t></w:r></w:p></w:body></w:document>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        let docx_bytes = cursor.into_inner();
+
+        let extracted = worker
+            .process_file(
+                &docx_bytes,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            .await
+            .unwrap();
+        assert!(extracted.contains("Patient Nikolas"), "got: {extracted}");
+        assert!(extracted.contains("AMKA 01019012345"), "got: {extracted}");
+        assert_eq!(
+            fallback_calls.load(Ordering::SeqCst),
+            0,
+            "Native DOCX extraction must not invoke OCR fallback provider"
+        );
+
+        let bad_docx = worker
+            .process_file(
+                b"not a valid zip archive",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_docx, "MOCK_FALLBACK");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+
+        let bad_pdf = worker
+            .process_file(b"not a valid pdf", "application/pdf")
+            .await
+            .unwrap();
+        assert_eq!(bad_pdf, "MOCK_FALLBACK");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_http_audit_forwarder_success_and_error_paths() {
+        #[derive(Clone, Default)]
+        struct CaptureState {
+            auth: Arc<AsyncMutex<Option<String>>>,
+            body: Arc<AsyncMutex<Option<Value>>>,
+        }
+
+        async fn ok_handler(
+            State(st): State<CaptureState>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> StatusCode {
+            let auth = headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *st.auth.lock().await = auth;
+            *st.body.lock().await = Some(body);
+            StatusCode::OK
+        }
+
+        async fn fail_handler() -> StatusCode {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+
+        let state = CaptureState::default();
+        let app = Router::new()
+            .route("/ok", post(ok_handler))
+            .route("/fail", post(fail_handler))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let report = ScrubbingReport {
+            sanitized_text: "redacted".into(),
+            is_blocked: true,
+            redactions: vec![Redaction {
+                rule_id: "R1".into(),
+                action: EnforcementAction::Redact,
+                offset: 0,
+                length: 4,
+                placeholder: "[T_1]".into(),
+                category: PiiCategory::ContactInfo,
+            }],
+            token_map: TokenMap::new(),
+            execution_time_ms: 42,
+            potential_misses: vec![],
+        };
+
+        let ok_fwd = HttpAuditForwarder::new(
+            format!("http://{}/ok", addr),
+            SecretString::new("test-siem-token".into()),
+        );
+        ok_fwd
+            .forward_log(
+                &[0xde, 0xad],
+                &[0xbe, 0xef],
+                &[0xca, 0xfe],
+                &report,
+                "alice",
+            )
+            .await
+            .expect("HTTP 200 SIEM endpoint must succeed");
+
+        assert_eq!(
+            state.auth.lock().await.as_deref(),
+            Some("Bearer test-siem-token")
+        );
+        let captured = state.body.lock().await.clone().unwrap();
+        assert_eq!(captured["ciphertext"], "dead");
+        assert_eq!(captured["nonce"], "beef");
+        assert_eq!(captured["integrity_hash"], "cafe");
+        assert_eq!(captured["is_blocked"], true);
+        assert_eq!(captured["redactions_count"], 1);
+        assert_eq!(captured["execution_time_ms"], 42);
+        assert_eq!(captured["username"], "alice");
+
+        let fail_fwd = HttpAuditForwarder::new(
+            format!("http://{}/fail", addr),
+            SecretString::new("test-siem-token".into()),
+        );
+        let err = fail_fwd
+            .forward_log(&[1], &[2], &[3], &report, "alice")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SovereignError::InternalError(ref m) if m.contains("500")),
+            "Expected HTTP 500 InternalError, got: {:?}",
+            err
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_openai_gateway_route_prompt_model_override_and_errors() {
+        struct FipsGuard(Option<String>);
+        impl Drop for FipsGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("WARDEN_FIPS_MODE", v),
+                    None => std::env::remove_var("WARDEN_FIPS_MODE"),
+                }
+            }
+        }
+
+        let _env_lock = TEST_ENV_MUTEX.lock().await;
+        let _fips_guard = FipsGuard(std::env::var("WARDEN_FIPS_MODE").ok());
+        std::env::remove_var("WARDEN_FIPS_MODE");
+
+        #[derive(Clone, Default)]
+        struct MockLlmState {
+            last_auth: Arc<AsyncMutex<Option<String>>>,
+            last_payload: Arc<AsyncMutex<Option<Value>>>,
+        }
+
+        async fn chat_ok(
+            State(st): State<MockLlmState>,
+            headers: HeaderMap,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            let auth = headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *st.last_auth.lock().await = auth;
+            *st.last_payload.lock().await = Some(body);
+            Json(json!({
+                "choices": [{ "message": { "content": "Upstream reply OK" } }]
+            }))
+        }
+        async fn chat_502() -> StatusCode {
+            StatusCode::BAD_GATEWAY
+        }
+        async fn chat_badjson() -> Json<Value> {
+            Json(json!({ "choices": [] }))
+        }
+
+        let st = MockLlmState::default();
+        let app = Router::new()
+            .route("/chat", post(chat_ok))
+            .route("/err502", post(chat_502))
+            .route("/badjson", post(chat_badjson))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let gw = OpenAIGateway::with_model(
+            SecretString::new("gw-secret-key".into()),
+            format!("http://{}/chat", addr),
+            "gpt-4o-mini".into(),
+        );
+        let reply1 = gw
+            .route_prompt("hello", &[String::from("policy doc")])
+            .await
+            .unwrap();
+        assert_eq!(reply1, "Upstream reply OK");
+        assert_eq!(
+            st.last_auth.lock().await.as_deref(),
+            Some("Bearer gw-secret-key")
+        );
+        assert_eq!(
+            st.last_payload.lock().await.as_ref().unwrap()["model"],
+            "gpt-4o-mini"
+        );
+
+        let _ = gw
+            .route_prompt_with_model("hello", &[], Some("gpt-4.1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.last_payload.lock().await.as_ref().unwrap()["model"],
+            "gpt-4.1"
+        );
+
+        let _ = gw
+            .route_prompt_with_model("hello", &[], Some("   "))
+            .await
+            .unwrap();
+        assert_eq!(
+            st.last_payload.lock().await.as_ref().unwrap()["model"],
+            "gpt-4o-mini"
+        );
+
+        let gw_502 = OpenAIGateway::new(
+            SecretString::new("k".into()),
+            format!("http://{}/err502", addr),
+        );
+        assert!(matches!(
+            gw_502.route_prompt("hi", &[]).await,
+            Err(SovereignError::UpstreamError(ref m)) if m.contains("502")
+        ));
+
+        let gw_bad = OpenAIGateway::new(
+            SecretString::new("k".into()),
+            format!("http://{}/badjson", addr),
+        );
+        assert!(matches!(
+            gw_bad.route_prompt("hi", &[]).await,
+            Err(SovereignError::UpstreamError(_))
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_worker_storage_validate_thread_access_enqueue_and_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("audit.db").to_string_lossy().to_string();
+        let kb_path = tmp.path().join("kb").to_string_lossy().to_string();
+        let pepper = SecretVec::from(vec![0x55u8; 32]);
+
+        let queue = GroundingQueue::new(db_path.clone(), &pepper, None, None).unwrap();
+        let storage = WorkerStorage::with_pool(
+            &db_path,
+            &kb_path,
+            Arc::new(pepper),
+            queue.pool.clone(),
+            Some(queue.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        {
+            let conn = storage.pool.get().unwrap();
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, username TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, username) VALUES ('thread-1', 'alice')",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(storage
+            .validate_thread_access("thread-1", "alice")
+            .await
+            .unwrap());
+        assert!(!storage
+            .validate_thread_access("thread-1", "bob")
+            .await
+            .unwrap());
+
+        let unauth = storage
+            .enqueue_search(
+                "find docs".into(),
+                HashMap::new(),
+                "thread-1".into(),
+                "bob".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unauth, SovereignError::UnauthorizedAccess(_)),
+            "Expected UnauthorizedAccess for bob, got: {:?}",
+            unauth
+        );
+
+        let job_id = storage
+            .enqueue_search(
+                "find docs".into(),
+                HashMap::new(),
+                "thread-1".into(),
+                "alice".into(),
+            )
+            .await
+            .unwrap();
+        assert!(!job_id.is_empty());
+
+        queue.shutdown().await;
+        storage.shutdown().await;
+    }
+
+    fn resolve_iw_cli_bin() -> PathBuf {
+        let current = std::env::current_exe().unwrap();
+        if let Some(target_dir) = current.parent().and_then(|p| p.parent()) {
+            let sibling = target_dir.join("iw-cli");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+        let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target");
+        for profile in ["release", "debug"] {
+            let cand = workspace_target.join(profile).join("iw-cli");
+            if cand.exists() {
+                return cand;
+            }
+        }
+        panic!("iw-cli binary not found in target/release or target/debug; build iw-cli first");
+    }
+
+    #[tokio::test]
+    async fn test_cli_report_migrate_gdpr_and_error_guards() {
+        let cli_bin = resolve_iw_cli_bin();
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("cli_audit.db");
+        let db_str = db_path.to_string_lossy().to_string();
+        let pepper_str = "01234567890123456789012345678901";
+        let pepper_bytes = pepper_str.as_bytes().to_vec();
+
+        let auditor = AsyncAuditor::spawn(&db_str, SecretVec::from(pepper_bytes), None)
+            .await
+            .unwrap();
+        auditor
+            .log_report(
+                ScrubbingReport {
+                    sanitized_text: "hello [NAME_1]".into(),
+                    is_blocked: false,
+                    redactions: vec![Redaction {
+                        rule_id: "TEST_RULE".into(),
+                        action: EnforcementAction::Redact,
+                        offset: 6,
+                        length: 5,
+                        placeholder: "[NAME_1]".into(),
+                        category: PiiCategory::IndividualName,
+                    }],
+                    token_map: TokenMap::new(),
+                    execution_time_ms: 1,
+                    potential_misses: vec![],
+                },
+                "hello Alice".into(),
+                "userA".into(),
+            )
+            .await
+            .unwrap();
+        auditor
+            .log_report(
+                ScrubbingReport {
+                    sanitized_text: "[BLOCKED]".into(),
+                    is_blocked: true,
+                    redactions: vec![],
+                    token_map: TokenMap::new(),
+                    execution_time_ms: 1,
+                    potential_misses: vec![],
+                },
+                "bad secret".into(),
+                "userB".into(),
+            )
+            .await
+            .unwrap();
+        auditor.shutdown().await;
+
+        // 1. iw-cli report
+        let rep = std::process::Command::new(&cli_bin)
+            .args(["report", "--db", &db_str])
+            .output()
+            .unwrap();
+        assert!(
+            rep.status.success(),
+            "iw-cli report failed: {}",
+            String::from_utf8_lossy(&rep.stderr)
+        );
+        let rep_out = String::from_utf8_lossy(&rep.stdout);
+        assert!(rep_out.contains("IRONWARDEN RISK MITIGATION REPORT"));
+        assert!(rep_out.contains("Total Prompts Scanned : 2"));
+        assert!(rep_out.contains("Total Prompts Blocked : 1"));
+        assert!(rep_out.contains("TEST_RULE: 1 hits"));
+
+        // 2. Downgrade row 1 to legacy pre-v1.3 GDPR [REDACTED] state and run migrate-gdpr dry-run + --confirm + verify
+        {
+            let conn = rusqlite::Connection::open(&db_str).unwrap();
+            iw_core::audit::set_audit_schema_version(&conn, 0).unwrap();
+            conn.execute("DELETE FROM ephemeral_raw_logs WHERE id = 1", [])
+                .unwrap();
+            conn.execute(
+                "UPDATE audit_reports SET username = '[REDACTED]' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        let dry = std::process::Command::new(&cli_bin)
+            .args(["migrate-gdpr", "--db", &db_str])
+            .env("WARDEN_PEPPER", pepper_str)
+            .output()
+            .unwrap();
+        assert!(
+            dry.status.success(),
+            "migrate-gdpr dry-run failed: {}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let dry_out = String::from_utf8_lossy(&dry.stdout);
+        assert!(dry_out.contains("Dry-run: found 1 legacy untagged GDPR tombstone(s)"));
+        {
+            let conn = rusqlite::Connection::open(&db_str).unwrap();
+            assert_eq!(iw_core::audit::get_audit_schema_version(&conn).unwrap(), 0);
+        }
+
+        let confirm = std::process::Command::new(&cli_bin)
+            .args(["migrate-gdpr", "--db", &db_str, "--confirm"])
+            .env("WARDEN_PEPPER", pepper_str)
+            .output()
+            .unwrap();
+        assert!(
+            confirm.status.success(),
+            "migrate-gdpr --confirm failed: {}",
+            String::from_utf8_lossy(&confirm.stderr)
+        );
+        let confirm_out = String::from_utf8_lossy(&confirm.stdout);
+        assert!(confirm_out.contains("Migrated 1 legacy GDPR tombstone record(s)"));
+
+        let verify = std::process::Command::new(&cli_bin)
+            .args(["verify", "--db", &db_str])
+            .env("WARDEN_PEPPER", pepper_str)
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "iw-cli verify after migrate-gdpr failed: {}{}",
+            String::from_utf8_lossy(&verify.stdout),
+            String::from_utf8_lossy(&verify.stderr)
+        );
+
+        // 3. Short WARDEN_PEPPER guard (< 32 bytes)
+        let short_pep = std::process::Command::new(&cli_bin)
+            .args(["verify", "--db", &db_str])
+            .env("WARDEN_PEPPER", "too-short")
+            .output()
+            .unwrap();
+        assert!(!short_pep.status.success());
+        assert!(String::from_utf8_lossy(&short_pep.stderr).contains("at least 32 bytes"));
+
+        // 4. Missing DB file guard
+        let missing_db = tmp.path().join("nonexistent.db");
+        let missing_out = std::process::Command::new(&cli_bin)
+            .args(["report", "--db", &missing_db.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(!missing_out.status.success());
+        assert!(String::from_utf8_lossy(&missing_out.stderr).contains("does not exist"));
     }
 }

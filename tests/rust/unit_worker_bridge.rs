@@ -130,6 +130,8 @@ mod tests {
             jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
             metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
         });
 
         let app = create_bridge_router(state);
@@ -209,6 +211,8 @@ mod tests {
             jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(100)),
             metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
         });
 
         let app = create_bridge_router(state);
@@ -231,6 +235,12 @@ mod tests {
         let body_str = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::OK, "Body: {}", body_str);
         assert!(body_str.contains("HEALTHY"));
+        assert!(
+            body_str.contains(env!("CARGO_PKG_VERSION")),
+            "Plaintext /health should contain crate version {}, got: {}",
+            env!("CARGO_PKG_VERSION"),
+            body_str
+        );
 
         // 2. JSON health check
         let json_health_req = Request::builder()
@@ -343,6 +353,8 @@ mod tests {
             jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
             metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
         });
 
         let app = create_bridge_router(state);
@@ -412,6 +424,8 @@ mod tests {
             jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
             metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
         });
 
         let app = create_bridge_router(state);
@@ -507,6 +521,8 @@ mod tests {
             jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
             metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
         });
 
         let app = create_bridge_router(state);
@@ -552,5 +568,533 @@ mod tests {
     async fn test_get_proxy_http_client_with_pinned_socket_addr() {
         let pinned: std::net::SocketAddr = "127.0.0.1:11434".parse().unwrap();
         let _client = get_proxy_http_client(Some(("localhost", pinned)));
+    }
+
+    #[tokio::test]
+    async fn test_bridge_state_reuses_pinned_proxy_client() {
+        let pepper = SecretVec::from(vec![0u8; 32]);
+        let queue = GroundingQueue::new(
+            "file::memory:?cache=shared".to_string(),
+            &pepper,
+            None,
+            None,
+        )
+        .unwrap();
+        let session_manager =
+            LocalSessionManager::new("file::memory:?cache=shared".to_string(), &pepper).unwrap();
+
+        struct DummyStorage;
+        #[async_trait]
+        impl StorageProvider for DummyStorage {
+            async fn fetch_context(&self, _: &str, _: &str) -> Result<Vec<String>, SovereignError> {
+                Ok(vec![])
+            }
+            async fn log_audit_event(
+                &self,
+                _: &ScrubbingReport,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn validate_job_access(&self, _: &str, _: &str) -> Result<bool, SovereignError> {
+                Ok(true)
+            }
+            async fn purge_user_data(&self, _: &str) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn check_health(&self) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn get_compliance_report(&self) -> Result<ComplianceReport, SovereignError> {
+                unimplemented!()
+            }
+        }
+
+        let state = BridgeState {
+            shield: Arc::new(MockPiiShield),
+            grounding_shield: Arc::new(MockGroundingShield),
+            queue: Arc::new(queue),
+            storage: Arc::new(DummyStorage),
+            session_manager,
+            jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
+            ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
+        };
+
+        let _default_client = state.proxy_http_client(None);
+        assert_eq!(state.cached_pinned_client_count(), 0);
+
+        let pinned: std::net::SocketAddr = "127.0.0.1:11434".parse().unwrap();
+        let _c1 = state.proxy_http_client(Some(("localhost", pinned)));
+        let _c2 = state.proxy_http_client(Some(("localhost", pinned)));
+        assert_eq!(state.cached_pinned_client_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiter_enforces_burst_and_replenishes_at_25_rps() {
+        let pepper = SecretVec::from(vec![0u8; 32]);
+        let queue = GroundingQueue::new(
+            "file::memory:?cache=shared".to_string(),
+            &pepper,
+            None,
+            None,
+        )
+        .unwrap();
+        let session_manager =
+            LocalSessionManager::new("file::memory:?cache=shared".to_string(), &pepper).unwrap();
+
+        struct DummyStorage;
+        #[async_trait]
+        impl StorageProvider for DummyStorage {
+            async fn fetch_context(&self, _: &str, _: &str) -> Result<Vec<String>, SovereignError> {
+                Ok(vec![])
+            }
+            async fn log_audit_event(
+                &self,
+                _: &ScrubbingReport,
+                _: &str,
+                _: &str,
+            ) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn validate_job_access(&self, _: &str, _: &str) -> Result<bool, SovereignError> {
+                Ok(true)
+            }
+            async fn purge_user_data(&self, _: &str) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn check_health(&self) -> Result<(), SovereignError> {
+                Ok(())
+            }
+            async fn get_compliance_report(&self) -> Result<ComplianceReport, SovereignError> {
+                unimplemented!()
+            }
+        }
+
+        let state = Arc::new(BridgeState {
+            shield: Arc::new(MockPiiShield),
+            grounding_shield: Arc::new(MockGroundingShield),
+            queue: Arc::new(queue),
+            storage: Arc::new(DummyStorage),
+            session_manager,
+            jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
+            ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(200)),
+            metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
+        });
+
+        let app = create_bridge_router(state);
+        let client_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8080));
+
+        let mut saw_429 = false;
+        for _ in 0..115 {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v1/models")
+                .extension(axum::extract::ConnectInfo(client_addr))
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_429, "Expected burst > 100 to trigger HTTP 429");
+
+        // At 40ms/token (25 RPS), sleeping 150ms replenishes ~3 tokens (vs 0 under 25s period)
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .extension(axum::extract::ConnectInfo(client_addr))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "Expected replenished token after 150ms (request reaches JWT auth instead of 429)"
+        );
+    }
+
+    struct DeterministicEmailSsnShield;
+    #[async_trait]
+    impl PiiShield for DeterministicEmailSsnShield {
+        async fn sanitize_prompt(
+            &self,
+            prompt: &str,
+            session: Option<&iw_core::SessionContext>,
+        ) -> Result<ScrubbingReport, SovereignError> {
+            let mut sanitized = prompt.to_string();
+            let mut map = TokenMap::new();
+            for (needle, token) in [
+                ("nikos.bridge@example.com", "[EMAIL_1]"),
+                ("nikos.anth@example.com", "[EMAIL_2]"),
+                ("123-45-6789", "[SSN_1]"),
+            ] {
+                if sanitized.contains(needle) {
+                    sanitized = sanitized.replace(needle, token);
+                    map.insert(token.to_string(), needle.to_string());
+                    if let Some(ctx) = session {
+                        ctx.token_to_pii
+                            .insert(token.to_string(), needle.to_string());
+                    }
+                }
+            }
+            Ok(ScrubbingReport {
+                sanitized_text: sanitized,
+                is_blocked: false,
+                redactions: vec![],
+                token_map: map,
+                execution_time_ms: 1,
+                potential_misses: vec![],
+            })
+        }
+
+        fn restore_prompt(&self, response: &str, map: &TokenMap) -> Result<String, SovereignError> {
+            let mut out = response.to_string();
+            for (k, v) in map {
+                out = out.replace(k, v);
+            }
+            Ok(out)
+        }
+    }
+
+    struct HealthyNoopStorage;
+    #[async_trait]
+    impl StorageProvider for HealthyNoopStorage {
+        async fn fetch_context(&self, _: &str, _: &str) -> Result<Vec<String>, SovereignError> {
+            Ok(vec![])
+        }
+        async fn log_audit_event(
+            &self,
+            _: &ScrubbingReport,
+            _: &str,
+            _: &str,
+        ) -> Result<(), SovereignError> {
+            Ok(())
+        }
+        async fn validate_job_access(&self, _: &str, _: &str) -> Result<bool, SovereignError> {
+            Ok(true)
+        }
+        async fn purge_user_data(&self, _: &str) -> Result<(), SovereignError> {
+            Ok(())
+        }
+        async fn check_health(&self) -> Result<(), SovereignError> {
+            Ok(())
+        }
+        async fn get_compliance_report(&self) -> Result<ComplianceReport, SovereignError> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_streaming_openai_tool_calls_and_reasoning_rehydration() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::Mutex as AsyncMutex;
+
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.0.drain(..) {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _env_lock = iw_worker::TEST_ENV_MUTEX.lock().await;
+        let _guard = EnvGuard(vec![
+            (
+                "WARDEN_JWT_AUDIENCE",
+                std::env::var("WARDEN_JWT_AUDIENCE").ok(),
+            ),
+            ("WARDEN_JWT_ISSUER", std::env::var("WARDEN_JWT_ISSUER").ok()),
+            (
+                "ALLOW_PRIVATE_TARGET_URL",
+                std::env::var("ALLOW_PRIVATE_TARGET_URL").ok(),
+            ),
+        ]);
+        std::env::set_var("WARDEN_JWT_AUDIENCE", "test_aud");
+        std::env::set_var("WARDEN_JWT_ISSUER", "test_iss");
+        std::env::set_var("ALLOW_PRIVATE_TARGET_URL", "true");
+
+        let upstream_seen = Arc::new(AsyncMutex::new(Vec::<serde_json::Value>::new()));
+        let seen_clone = upstream_seen.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(req_body): Json<serde_json::Value>| {
+                let seen_inner = seen_clone.clone();
+                async move {
+                    seen_inner.lock().await.push(req_body);
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "Contact [EMAIL_1] with [SSN_1].",
+                                "reasoning_content": "Checked [EMAIL_1] and [SSN_1] policy.",
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "lookup_person",
+                                        "arguments": "{\"email\":\"[EMAIL_1]\",\"ssn\":\"[SSN_1]\",\"note\":\"line1\\nline2\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let pepper = SecretVec::from(vec![0u8; 32]);
+        let queue = GroundingQueue::new(
+            "file::memory:?cache=shared".to_string(),
+            &pepper,
+            None,
+            None,
+        )
+        .unwrap();
+        let session_manager =
+            LocalSessionManager::new("file::memory:?cache=shared".to_string(), &pepper).unwrap();
+        let state = Arc::new(BridgeState {
+            shield: Arc::new(DeterministicEmailSsnShield),
+            grounding_shield: Arc::new(MockGroundingShield),
+            queue: Arc::new(queue),
+            storage: Arc::new(HealthyNoopStorage),
+            session_manager,
+            jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
+            ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
+        });
+        let app = create_bridge_router(state);
+
+        let claims = CustomClaims {
+            sub: "bridge_user_oai".to_string(),
+            exp: 9999999999,
+            iss: "test_iss".to_string(),
+            aud: "test_aud".to_string(),
+            roles: vec!["admin".to_string()],
+        };
+        let key = EncodingKey::from_rsa_pem(PRIVATE_KEY_PEM).unwrap();
+        let token = encode(&Header::new(Algorithm::RS256), &claims, &key).unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json")
+            .header(
+                "X-IronWarden-Target-URL",
+                format!("http://{}/v1/chat/completions", upstream_addr),
+            )
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                8080,
+            ))))
+            .body(Body::from(
+                r#"{"model":"gpt-4o","stream":false,"messages":[{"role":"user","content":"User nikos.bridge@example.com SSN 123-45-6789"}]}"#,
+            ))
+            .unwrap();
+
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let msg = &json["choices"][0]["message"];
+        assert_eq!(
+            msg["content"],
+            "Contact nikos.bridge@example.com with 123-45-6789."
+        );
+        assert_eq!(
+            msg["reasoning_content"],
+            "Checked nikos.bridge@example.com and 123-45-6789 policy."
+        );
+        let args_str = msg["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let parsed_args: serde_json::Value = serde_json::from_str(args_str)
+            .expect("Rehydrated tool_calls.function.arguments must remain valid JSON");
+        assert_eq!(parsed_args["email"], "nikos.bridge@example.com");
+        assert_eq!(parsed_args["ssn"], "123-45-6789");
+        assert_eq!(parsed_args["note"], "line1\nline2");
+
+        let captured = upstream_seen.lock().await;
+        let forwarded = captured[0].to_string();
+        assert!(!forwarded.contains("nikos.bridge@example.com"));
+        assert!(!forwarded.contains("123-45-6789"));
+
+        upstream_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_non_streaming_anthropic_thinking_and_tool_use_input_rehydration() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::Mutex as AsyncMutex;
+
+        struct EnvGuard(Vec<(&'static str, Option<String>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, prev) in self.0.drain(..) {
+                    match prev {
+                        Some(v) => std::env::set_var(k, v),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let _env_lock = iw_worker::TEST_ENV_MUTEX.lock().await;
+        let _guard = EnvGuard(vec![
+            (
+                "WARDEN_JWT_AUDIENCE",
+                std::env::var("WARDEN_JWT_AUDIENCE").ok(),
+            ),
+            ("WARDEN_JWT_ISSUER", std::env::var("WARDEN_JWT_ISSUER").ok()),
+            (
+                "ALLOW_PRIVATE_TARGET_URL",
+                std::env::var("ALLOW_PRIVATE_TARGET_URL").ok(),
+            ),
+        ]);
+        std::env::set_var("WARDEN_JWT_AUDIENCE", "test_aud");
+        std::env::set_var("WARDEN_JWT_ISSUER", "test_iss");
+        std::env::set_var("ALLOW_PRIVATE_TARGET_URL", "true");
+
+        let upstream_seen = Arc::new(AsyncMutex::new(Vec::<serde_json::Value>::new()));
+        let seen_clone = upstream_seen.clone();
+        let mock_app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(req_body): Json<serde_json::Value>| {
+                let seen_inner = seen_clone.clone();
+                async move {
+                    seen_inner.lock().await.push(req_body);
+                    Json(serde_json::json!({
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            { "type": "thinking", "thinking": "Inspecting [EMAIL_2] and [SSN_1]" },
+                            { "type": "text", "text": "Summary for [EMAIL_2]: [SSN_1]" },
+                            {
+                                "type": "tool_use",
+                                "id": "toolu_1",
+                                "name": "lookup",
+                                "input": {
+                                    "nested": { "contact": "[EMAIL_2]" },
+                                    "items": ["[SSN_1]"]
+                                }
+                            }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let upstream_srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let pepper = SecretVec::from(vec![0u8; 32]);
+        let queue = GroundingQueue::new(
+            "file::memory:?cache=shared".to_string(),
+            &pepper,
+            None,
+            None,
+        )
+        .unwrap();
+        let session_manager =
+            LocalSessionManager::new("file::memory:?cache=shared".to_string(), &pepper).unwrap();
+        let state = Arc::new(BridgeState {
+            shield: Arc::new(DeterministicEmailSsnShield),
+            grounding_shield: Arc::new(MockGroundingShield),
+            queue: Arc::new(queue),
+            storage: Arc::new(HealthyNoopStorage),
+            session_manager,
+            jwt_public_key: SecretVec::from(PUBLIC_KEY_PEM.to_vec()),
+            ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            metrics: Arc::new(GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
+        });
+        let app = create_bridge_router(state);
+
+        let claims = CustomClaims {
+            sub: "bridge_user_anth".to_string(),
+            exp: 9999999999,
+            iss: "test_iss".to_string(),
+            aud: "test_aud".to_string(),
+            roles: vec!["admin".to_string()],
+        };
+        let key = EncodingKey::from_rsa_pem(PRIVATE_KEY_PEM).unwrap();
+        let token = encode(&Header::new(Algorithm::RS256), &claims, &key).unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json")
+            .header(
+                "X-IronWarden-Target-URL",
+                format!("http://{}/v1/messages", upstream_addr),
+            )
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                8080,
+            ))))
+            .body(Body::from(
+                r#"{"model":"claude-3-5-sonnet-20241022","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"User nikos.anth@example.com SSN 123-45-6789"}]}"#,
+            ))
+            .unwrap();
+
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let blocks = json["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0]["thinking"],
+            "Inspecting nikos.anth@example.com and 123-45-6789"
+        );
+        assert_eq!(
+            blocks[1]["text"],
+            "Summary for nikos.anth@example.com: 123-45-6789"
+        );
+        assert_eq!(
+            blocks[2]["input"]["nested"]["contact"],
+            "nikos.anth@example.com"
+        );
+        assert_eq!(blocks[2]["input"]["items"][0], "123-45-6789");
+
+        let captured = upstream_seen.lock().await;
+        let forwarded = captured[0].to_string();
+        assert!(!forwarded.contains("nikos.anth@example.com"));
+        assert!(!forwarded.contains("123-45-6789"));
+
+        upstream_srv.abort();
     }
 }

@@ -44,7 +44,7 @@ pub async fn handle_request_internal(
             capabilities: serde_json::Value::Object(serde_json::Map::new()),
             server_info: ServerInfo {
                 name: "IronWarden",
-                version: "1.0.0-rc.1",
+                version: env!("CARGO_PKG_VERSION"),
             },
         };
         let resp = JsonRpcResponse::success(id, result);
@@ -395,8 +395,17 @@ pub async fn handle_request_internal(
     }
 
     // 3. Inference
+    let model_override = params
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
     let llm_response = router
-        .route_prompt(&query_report.sanitized_text, &sanitized_context)
+        .route_prompt_with_model(
+            &query_report.sanitized_text,
+            &sanitized_context,
+            model_override,
+        )
         .await?;
 
     // 4. Restore & Egress

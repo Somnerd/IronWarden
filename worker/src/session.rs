@@ -1,4 +1,5 @@
 use crate::grounding::get_redis_con;
+use crate::sqlite_pool::create_shared_pool;
 use dashmap::DashMap;
 use iw_core::{AadCipher, SessionContext, SessionState, SovereignError};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -10,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+const SESSION_ENCRYPTION_SALT: &[u8] = b"warden-v1-session-encryption";
 
 /// Consolidated Local Session Manager.
 pub struct LocalSessionManager {
@@ -25,32 +27,16 @@ pub struct LocalSessionManager {
 
 impl LocalSessionManager {
     pub fn new(db_path: String, pepper: &SecretVec<u8>) -> Result<Arc<Self>, SovereignError> {
-        let manager = SqliteConnectionManager::file(&db_path).with_init(|c| {
-            c.busy_timeout(std::time::Duration::from_millis(10000))?;
-            c.execute_batch(
-                "
-                    PRAGMA journal_mode = WAL; 
-                    PRAGMA synchronous = NORMAL;
-                    PRAGMA secure_delete = ON;
-                ",
-            )?;
-            Ok(())
-        });
+        let pool = create_shared_pool(&db_path, 15)?;
+        let pepper = Arc::new(SecretVec::new(pepper.expose_secret().to_vec()));
+        Self::with_pool(db_path, pool, pepper)
+    }
 
-        let pool = r2d2::Pool::builder()
-            .max_size(15)
-            .build(manager)
-            .map_err(|e| {
-                SovereignError::StorageError(format!("Failed to create connection pool: {}", e))
-            })?;
-
-        let conn = pool.get().map_err(|e| {
-            SovereignError::StorageError(format!("Failed to get connection from pool: {}", e))
-        })?;
-        conn.execute_batch("
-            CREATE TABLE IF NOT EXISTS sessions (username TEXT PRIMARY KEY, session_data TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP);
-        ").map_err(|e| SovereignError::StorageError(format!("Failed to create sessions table: {}", e)))?;
-
+    pub fn with_pool(
+        db_path: String,
+        pool: r2d2::Pool<SqliteConnectionManager>,
+        pepper: Arc<SecretVec<u8>>,
+    ) -> Result<Arc<Self>, SovereignError> {
         let redis_url = std::env::var("REDIS_URL").ok();
         let redis_client = redis_url.and_then(|url| redis::Client::open(url).ok());
         if redis_client.is_some() {
@@ -60,8 +46,8 @@ impl LocalSessionManager {
         let manager = Arc::new(Self {
             sessions: DashMap::new(),
             flushed_at: DashMap::new(),
-            db_path: db_path.clone(),
-            pepper: Arc::new(SecretVec::new(pepper.expose_secret().to_vec())),
+            db_path,
+            pepper,
             pool,
             redis_client,
         });
@@ -90,7 +76,7 @@ impl LocalSessionManager {
         let username_str = username.to_string();
         let pool = self.pool.clone();
 
-        let mut encrypted_data = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+        let mut encrypted_data = tokio::task::spawn_blocking(move || {
             let conn = pool.get().map_err(|e| SovereignError::InternalError(format!("Pool error: {}", e)))?;
             let mut stmt = conn.prepare("SELECT session_data FROM sessions WHERE username = ?1").map_err(|e| SovereignError::StorageError(e.to_string()))?;
             let mut rows = stmt.query([username_str]).map_err(|e| {
@@ -122,38 +108,23 @@ impl LocalSessionManager {
             }
         }
 
-        let username_str = username.to_string();
-        let pepper = self.pepper.clone();
         let ctx = match encrypted_data {
             Some(data) => {
-                let res = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                    // Decrypt session using centralized AadCipher (WP-98)
-                    let decrypted = AadCipher::decrypt(
-                        &data,
-                        &username_str,
-                        pepper.expose_secret(),
-                        b"warden-v1-session-encryption",
-                    )
-                    .map_err(|e| {
-                        SovereignError::InternalError(format!("Session decryption failed: {}", e))
-                    })?;
+                // Decrypt session inline using centralized AadCipher (WP-98)
+                let decrypted = AadCipher::decrypt(
+                    &data,
+                    username,
+                    self.pepper.expose_secret(),
+                    SESSION_ENCRYPTION_SALT,
+                )
+                .map_err(|e| {
+                    SovereignError::InternalError(format!("Session decryption failed: {}", e))
+                })?;
 
-                    let state: SessionState = serde_json::from_slice(&decrypted).map_err(|e| {
-                        SovereignError::InternalError(format!("Session corruption: {}", e))
-                    })?;
-                    Ok::<Arc<SessionContext>, SovereignError>(Arc::new(SessionContext::from(state)))
-                })
-                .await;
-                match res {
-                    Ok(Ok(ctx)) => ctx,
-                    Ok(Err(e)) => return Err(e),
-                    Err(e) => {
-                        return Err(SovereignError::InternalError(format!(
-                            "Blocking task failed: {}",
-                            e
-                        )))
-                    }
-                }
+                let state: SessionState = serde_json::from_slice(&decrypted).map_err(|e| {
+                    SovereignError::InternalError(format!("Session corruption: {}", e))
+                })?;
+                Arc::new(SessionContext::from(state))
             }
             None => Arc::new(SessionContext::new()),
         };
@@ -171,24 +142,24 @@ impl LocalSessionManager {
         let state = SessionState::from(ctx);
         let json_bytes = serde_json::to_vec(&state).unwrap_or_default();
 
+        // Encrypt session inline using centralized AadCipher (WP-98)
+        let combined = AadCipher::encrypt(
+            &json_bytes,
+            username,
+            self.pepper.expose_secret(),
+            SESSION_ENCRYPTION_SALT,
+        )?;
+
         let username_str = username.to_string();
         let pool = self.pool.clone();
-        let pepper = self.pepper.clone();
+        let combined_for_db = combined.clone();
 
-        let combined = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-            // Encrypt session using centralized AadCipher (WP-98)
-            let combined = AadCipher::encrypt(
-                &json_bytes,
-                &username_str,
-                pepper.expose_secret(),
-                b"warden-v1-session-encryption"
-            )?;
-
+        tokio::task::spawn_blocking(move || {
             let conn = pool.get().map_err(|e| SovereignError::InternalError(format!("Pool error: {}", e)))?;
             conn.execute(
                 "INSERT INTO sessions (username, session_data, updated_at) VALUES (?1, ?2, CURRENT_TIMESTAMP)
                  ON CONFLICT(username) DO UPDATE SET session_data = ?2, updated_at = CURRENT_TIMESTAMP",
-                (&username_str, &combined),
+                (&username_str, &combined_for_db),
             ).map_err(|e| {
                 if matches!(e, rusqlite::Error::SqliteFailure(ref err, _) if err.code == ErrorCode::DatabaseBusy) {
                     SovereignError::DatabaseBusy("Session DB busy".into())
@@ -196,7 +167,7 @@ impl LocalSessionManager {
                     SovereignError::StorageError(format!("Session persistence failed: {}", e))
                 }
             })?;
-            Ok::<Vec<u8>, SovereignError>(combined)
+            Ok::<(), SovereignError>(())
         }).await.map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
 
         // --- HA FIX (WP 90): Write to Redis for HA Clustered Access ---
@@ -204,7 +175,6 @@ impl LocalSessionManager {
             if let Some(mut con) = get_redis_con(client).await {
                 let redis_key = format!("iw:session:{}", username);
                 let _: Result<(), _> = con.set_ex(&redis_key, &combined, 86400).await;
-                // 24h TTL
             }
         }
 
@@ -222,29 +192,20 @@ impl LocalSessionManager {
             let last_accessed = item.value().last_accessed();
             let last_flushed = self.flushed_at.get(&username).map(|v| *v).unwrap_or(0);
 
-            // Only flush sessions that were modified/active
             if last_accessed <= last_flushed {
                 continue;
             }
 
             let state = SessionState::from(item.value().as_ref());
             let json_bytes = serde_json::to_vec(&state).unwrap_or_default();
-            let pepper = self.pepper.clone();
-            let username_c = username.clone();
 
-            // Encrypt session using centralized AadCipher (WP-98)
-            let combined_res = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                AadCipher::encrypt(
-                    &json_bytes,
-                    &username_c,
-                    pepper.expose_secret(),
-                    b"warden-v1-session-encryption",
-                )
-            })
-            .await
-            .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))?;
-
-            if let Ok(combined) = combined_res {
+            // Encrypt session inline using centralized AadCipher (WP-98)
+            if let Ok(combined) = AadCipher::encrypt(
+                &json_bytes,
+                &username,
+                self.pepper.expose_secret(),
+                SESSION_ENCRYPTION_SALT,
+            ) {
                 sessions_to_flush.push((username, combined, last_accessed));
             }
         }
@@ -260,7 +221,7 @@ impl LocalSessionManager {
         let num_flushed = db_payload.len();
 
         let pool = self.pool.clone();
-        iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut conn = pool.get().map_err(|e| SovereignError::InternalError(format!("Pool error: {}", e)))?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| {
                 if matches!(e, rusqlite::Error::SqliteFailure(ref err, _) if err.code == ErrorCode::DatabaseBusy) {

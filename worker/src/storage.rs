@@ -1,12 +1,34 @@
 use crate::audit::AsyncAuditor;
 use crate::grounding::GroundingQueue;
 use crate::librarian::LocalLibrarian;
+use crate::sqlite_pool::create_shared_pool;
 use async_trait::async_trait;
 use iw_core::{ComplianceReport, ScrubbingReport, SovereignError, StorageProvider};
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::ErrorCode;
 use secrecy::SecretVec;
 use std::sync::Arc;
-use tokio_rusqlite::Connection;
 use tracing::info;
+
+fn map_pool_err(e: r2d2::Error) -> SovereignError {
+    let s = e.to_string().to_lowercase();
+    if s.contains("busy") || s.contains("locked") {
+        SovereignError::DatabaseBusy("Storage DB busy".into())
+    } else {
+        SovereignError::StorageError(format!("Pool error: {}", e))
+    }
+}
+
+fn map_rusqlite_err(e: rusqlite::Error) -> SovereignError {
+    if matches!(
+        e,
+        rusqlite::Error::SqliteFailure(ref err, _) if err.code == ErrorCode::DatabaseBusy
+    ) {
+        SovereignError::DatabaseBusy("Storage DB busy".into())
+    } else {
+        SovereignError::StorageError(e.to_string())
+    }
+}
 
 /// The "Librarian" aggregator that provides the full StorageProvider trait implementation.
 pub struct WorkerStorage {
@@ -17,7 +39,7 @@ pub struct WorkerStorage {
     #[allow(dead_code)]
     db_path: String,
     #[doc(hidden)]
-    pub conn: Connection,
+    pub pool: r2d2::Pool<SqliteConnectionManager>,
 }
 
 impl WorkerStorage {
@@ -28,12 +50,40 @@ impl WorkerStorage {
         grounding_queue: Option<GroundingQueue>,
         remote_forwarder: Option<Arc<dyn crate::audit::RemoteAuditForwarder>>,
     ) -> Result<Self, SovereignError> {
+        let pool = match &grounding_queue {
+            Some(q) => q.pool.clone(),
+            None => create_shared_pool(audit_db_path, 15)?,
+        };
+        Self::with_pool(
+            audit_db_path,
+            knowledge_base_path,
+            Arc::new(pepper),
+            pool,
+            grounding_queue,
+            remote_forwarder,
+        )
+        .await
+    }
+
+    pub async fn with_pool(
+        audit_db_path: &str,
+        knowledge_base_path: &str,
+        pepper: Arc<SecretVec<u8>>,
+        pool: r2d2::Pool<SqliteConnectionManager>,
+        grounding_queue: Option<GroundingQueue>,
+        remote_forwarder: Option<Arc<dyn crate::audit::RemoteAuditForwarder>>,
+    ) -> Result<Self, SovereignError> {
         // Await the spawn to ensure DB is writable before boot
-        let auditor = AsyncAuditor::spawn(audit_db_path, pepper, remote_forwarder)
-            .await
-            .map_err(|e| {
-                SovereignError::StorageError(format!("Failed to initialize Async Auditor: {}", e))
-            })?;
+        let auditor = AsyncAuditor::spawn_with_pool(
+            audit_db_path,
+            pepper,
+            remote_forwarder,
+            Some(pool.clone()),
+        )
+        .await
+        .map_err(|e| {
+            SovereignError::StorageError(format!("Failed to initialize Async Auditor: {}", e))
+        })?;
 
         let librarian = LocalLibrarian::new(knowledge_base_path)
             .await
@@ -41,21 +91,12 @@ impl WorkerStorage {
                 SovereignError::StorageError(format!("Failed to initialize Librarian: {}", e))
             })?;
 
-        let conn = Connection::open(audit_db_path).await.map_err(|e| {
-            SovereignError::StorageError(format!("Failed to open storage DB: {}", e))
-        })?;
-        conn.call(|c| {
-            c.busy_timeout(std::time::Duration::from_millis(2000))?;
-            c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
-            Ok::<(), rusqlite::Error>(())
-        }).await.map_err(|e| SovereignError::StorageError(format!("Failed to set PRAGMAs: {}", e)))?;
-
         let storage = Self {
             auditor,
             grounding_queue: grounding_queue.clone(),
             librarian: Arc::new(librarian),
             db_path: audit_db_path.to_string(),
-            conn: conn.clone(),
+            pool: pool.clone(),
         };
 
         if let Some(queue) = grounding_queue {
@@ -64,7 +105,7 @@ impl WorkerStorage {
         }
 
         let db_path_clone = audit_db_path.to_string();
-        let conn_clone = storage.conn.clone();
+        let pool_cleanup = pool;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
@@ -80,19 +121,22 @@ impl WorkerStorage {
                     if total > 0 {
                         let percent_avail = (avail as f64 / total as f64) * 100.0;
                         if percent_avail < 10.0 {
-                            // Do NOT call std::process::exit(1) here to avoid DoS. Let upstream handle failed DB writes gracefully.
-                            tracing::warn!("WARNING: Disk space below 10% ({:.1}%). Triggering automatic purge of transient ephemeral logs older than 1 hour to prevent DatabaseFull hard-stops.", percent_avail);
-                            let _ = conn_clone
-                                .call(|c| {
+                            tracing::warn!(
+                                "WARNING: Disk space below 10% ({:.1}%). Triggering automatic purge of transient ephemeral logs older than 1 hour to prevent DatabaseFull hard-stops.",
+                                percent_avail
+                            );
+                            let pool_inner = pool_cleanup.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(conn) = pool_inner.get() {
                                     let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
                                     let cutoff_str = cutoff.format("%Y-%m-%d %H:%M:%S").to_string();
-                                    c.execute(
+                                    let _ = conn.execute(
                                         "DELETE FROM ephemeral_raw_logs WHERE timestamp < ?1 AND siem_acked = TRUE",
                                         [&cutoff_str],
-                                    )?;
-                                    Ok::<(), rusqlite::Error>(())
-                                })
-                                .await;
+                                    );
+                                }
+                            })
+                            .await;
                         }
                     }
                 }
@@ -109,26 +153,19 @@ impl WorkerStorage {
     ) -> Result<bool, SovereignError> {
         let thread_id = thread_id.to_string();
         let username = username.to_string();
-        let exists = self
-            .conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1 AND username = ?2)",
-                )?;
-                let exists: bool = stmt.query_row([thread_id, username], |row| row.get(0))?;
-                Ok::<bool, rusqlite::Error>(exists)
-            })
-            .await
-            .map_err(|e| {
-                let err_str = e.to_string().to_lowercase();
-                if err_str.contains("busy") || err_str.contains("locked") {
-                    SovereignError::DatabaseBusy("Storage DB busy".into())
-                } else {
-                    SovereignError::StorageError(e.to_string())
-                }
-            })?;
-
-        Ok(exists)
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(map_pool_err)?;
+            let mut stmt = conn
+                .prepare("SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1 AND username = ?2)")
+                .map_err(map_rusqlite_err)?;
+            let exists: bool = stmt
+                .query_row([thread_id, username], |row| row.get(0))
+                .map_err(map_rusqlite_err)?;
+            Ok(exists)
+        })
+        .await
+        .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))?
     }
 
     pub async fn enqueue_search(
@@ -149,16 +186,13 @@ impl WorkerStorage {
             SovereignError::StorageError("Grounding Queue not initialized".into())
         })?;
 
-        let job_id = queue
-            .enqueue(
-                sanitized_query,
-                options,
-                thread_id.clone(),
-                username.clone(),
-            )
-            .await?;
+        queue
+            .enqueue(sanitized_query, options, thread_id, username)
+            .await
+    }
 
-        Ok(job_id)
+    pub async fn shutdown(&self) {
+        self.auditor.shutdown().await;
     }
 }
 
@@ -193,26 +227,19 @@ impl StorageProvider for WorkerStorage {
     ) -> Result<bool, SovereignError> {
         let job_id = job_id.to_string();
         let username = username.to_string();
-        let exists = self
-            .conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT EXISTS(SELECT 1 FROM search_jobs WHERE id = ?1 AND username = ?2)",
-                )?;
-                let exists: bool = stmt.query_row([job_id, username], |row| row.get(0))?;
-                Ok::<bool, rusqlite::Error>(exists)
-            })
-            .await
-            .map_err(|e| {
-                let err_str = e.to_string().to_lowercase();
-                if err_str.contains("busy") || err_str.contains("locked") {
-                    SovereignError::DatabaseBusy("Storage DB busy".into())
-                } else {
-                    SovereignError::StorageError(e.to_string())
-                }
-            })?;
-
-        Ok(exists)
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(map_pool_err)?;
+            let mut stmt = conn
+                .prepare("SELECT EXISTS(SELECT 1 FROM search_jobs WHERE id = ?1 AND username = ?2)")
+                .map_err(map_rusqlite_err)?;
+            let exists: bool = stmt
+                .query_row([job_id, username], |row| row.get(0))
+                .map_err(map_rusqlite_err)?;
+            Ok(exists)
+        })
+        .await
+        .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))?
     }
 
     async fn purge_user_data(&self, username: &str) -> Result<(), SovereignError> {
@@ -227,20 +254,23 @@ impl StorageProvider for WorkerStorage {
             .await
             .map_err(|e| SovereignError::StorageError(format!("Librarian purge failed: {}", e)))?;
 
-        // 3. Purge from Main Storage DB (Threads, Sessions, Jobs)
-        let username_str2 = username_str.clone();
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "DELETE FROM search_jobs WHERE username = ?1",
-                    [&username_str2],
-                )?;
-                conn.execute("DELETE FROM threads WHERE username = ?1", [&username_str2])?;
-                conn.execute("DELETE FROM sessions WHERE username = ?1", [&username_str2])?;
-                Ok::<(), rusqlite::Error>(())
-            })
-            .await
-            .map_err(|e| SovereignError::StorageError(e.to_string()))?;
+        // 3. Purge from Main Storage DB (Jobs, Threads, Sessions)
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(map_pool_err)?;
+            conn.execute(
+                "DELETE FROM search_jobs WHERE username = ?1",
+                [&username_str],
+            )
+            .map_err(map_rusqlite_err)?;
+            conn.execute("DELETE FROM threads WHERE username = ?1", [&username_str])
+                .map_err(map_rusqlite_err)?;
+            conn.execute("DELETE FROM sessions WHERE username = ?1", [&username_str])
+                .map_err(map_rusqlite_err)?;
+            Ok::<(), SovereignError>(())
+        })
+        .await
+        .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
 
         Ok(())
     }
@@ -248,10 +278,14 @@ impl StorageProvider for WorkerStorage {
     async fn check_health(&self) -> Result<(), SovereignError> {
         self.auditor.check_health()?;
 
-        self.conn
-            .call(|conn| conn.query_row("SELECT 1", [], |_| Ok(())))
-            .await
-            .map_err(|e| SovereignError::StorageError(e.to_string()))?;
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(map_pool_err)?;
+            conn.query_row("SELECT 1", [], |_| Ok(()))
+                .map_err(map_rusqlite_err)
+        })
+        .await
+        .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
 
         self.librarian
             .check_health()

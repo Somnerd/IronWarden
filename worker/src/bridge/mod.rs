@@ -42,6 +42,46 @@ pub struct BridgeState {
     pub ingress_semaphore: Arc<tokio::sync::Semaphore>,
     /// Universal Gateway Prometheus Metrics Collector
     pub metrics: Arc<crate::metrics::GatewayMetrics>,
+    /// Pooled HTTP client for default upstream routing
+    pub http_client: reqwest::Client,
+    /// Bounded cache of DNS-pinned HTTP clients for `X-IronWarden-Target-URL`
+    pub pinned_clients: moka::sync::Cache<(String, std::net::SocketAddr), reqwest::Client>,
+}
+
+impl BridgeState {
+    pub fn default_http_client() -> reqwest::Client {
+        llm_gateway::get_proxy_http_client(None)
+    }
+
+    pub fn default_pinned_clients(
+    ) -> moka::sync::Cache<(String, std::net::SocketAddr), reqwest::Client> {
+        moka::sync::Cache::builder()
+            .max_capacity(256)
+            .time_to_live(std::time::Duration::from_secs(300))
+            .build()
+    }
+
+    pub fn proxy_http_client(
+        &self,
+        resolved_addr: Option<(&str, std::net::SocketAddr)>,
+    ) -> reqwest::Client {
+        match resolved_addr {
+            Some((host, addr)) => {
+                let normalized_host = host.to_ascii_lowercase();
+                let key = (normalized_host.clone(), addr);
+                self.pinned_clients.get_with(key, || {
+                    llm_gateway::get_proxy_http_client(Some((normalized_host.as_str(), addr)))
+                })
+            }
+            None => self.http_client.clone(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn cached_pinned_client_count(&self) -> u64 {
+        self.pinned_clients.run_pending_tasks();
+        self.pinned_clients.entry_count()
+    }
 }
 
 struct PermitStream<S> {
@@ -84,9 +124,10 @@ async fn concurrency_limiter(
 }
 
 pub fn create_bridge_router(state: Arc<BridgeState>) -> Router {
+    // 40 ms replenish interval = 25 requests/sec sustained, with a 100-request burst.
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
-            .per_second(25)
+            .per_millisecond(40)
             .burst_size(100)
             .finish()
             .expect("Failed to initialize Governor Rate Limiter"),

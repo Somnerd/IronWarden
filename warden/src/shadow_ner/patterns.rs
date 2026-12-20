@@ -1,3 +1,4 @@
+use aho_corasick::AhoCorasick;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -71,6 +72,19 @@ pub static GEOGRAPHIC_PROPER_NOUNS: LazyLock<HashSet<&'static str>> = LazyLock::
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()
+});
+
+pub static GEOGRAPHIC_PROPER_NOUNS_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(GEOGRAPHIC_PROPER_NOUNS.iter().copied())
+        .expect("Failed to build GEOGRAPHIC_PROPER_NOUNS AhoCorasick")
+});
+
+pub static GEOGRAPHIC_MAX_LEN: LazyLock<usize> = LazyLock::new(|| {
+    GEOGRAPHIC_PROPER_NOUNS
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0)
 });
 
 pub static ROLE_NOUN_BLOCKLIST: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {

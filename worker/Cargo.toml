@@ -36,6 +36,7 @@ futures.workspace = true
 secrecy.workspace = true
 bincode.workspace = true
 flume.workspace = true
+moka.workspace = true
 r2d2.workspace = true
 r2d2_sqlite.workspace = true
 pdf-extract.workspace = true

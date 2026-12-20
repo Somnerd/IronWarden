@@ -651,6 +651,76 @@ mod configurator_tests {
             );
         });
     }
+
+    #[test]
+    fn test_shipped_config_yaml_and_model_env_precedence() {
+        run_with_env(|| {
+            let extra_vars = [
+                "WARDEN_MODE",
+                "OPENAI_BASE_URL",
+                "UPSTREAM_LLM",
+                "UPSTREAM_OPENAI_URL",
+                "OPENAI_MODEL",
+                "WARDEN_LLM_MODEL",
+                "AUDIT_DB_PATH",
+                "KNOWLEDGE_PATH",
+                "BRIDGE_PORT",
+                "PORT",
+            ];
+            let saved: Vec<(&str, Option<String>)> = extra_vars
+                .iter()
+                .map(|&k| {
+                    let v = env::var(k).ok();
+                    env::remove_var(k);
+                    (k, v)
+                })
+                .collect();
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                let config_yaml = repo_root.join("config/config.yaml");
+                let manifest_yaml = repo_root.join("config/manifest.yaml");
+                let rules_dir = repo_root.join("config/rules");
+                assert!(config_yaml.exists(), "Expected shipped {:?}", config_yaml);
+
+                env::set_var("ALLOW_FALLBACK", "true");
+                env::set_var("WARDEN_MANIFEST_PATH", manifest_yaml.to_str().unwrap());
+                // Ensure strict checks pass too
+                let cfg = GlobalConfig::resolve_with_path(Some(&config_yaml)).unwrap();
+                assert_eq!(cfg.bridge_port, "8080");
+                assert_eq!(cfg.openai_model, "gpt-4");
+                assert!(rules_dir.exists());
+
+                // Check shipped config directly without WARDEN_MANIFEST_PATH override
+                env::remove_var("WARDEN_MANIFEST_PATH");
+                let cfg_raw = GlobalConfig::resolve_with_path(Some(&config_yaml)).unwrap();
+                assert_eq!(cfg_raw.warden_manifest_path, "config/manifest.yaml");
+                assert_eq!(cfg_raw.bridge_port, "8080");
+                assert_eq!(cfg_raw.openai_model, "gpt-4");
+
+                // Check model override precedence: OPENAI_MODEL > WARDEN_LLM_MODEL
+                env::set_var("WARDEN_LLM_MODEL", "llama3.2:latest");
+                let cfg_fallback_model =
+                    GlobalConfig::resolve_with_path(Some(&config_yaml)).unwrap();
+                assert_eq!(cfg_fallback_model.openai_model, "llama3.2:latest");
+
+                env::set_var("OPENAI_MODEL", "google/gemma-4-12b-qat");
+                let cfg_primary_model =
+                    GlobalConfig::resolve_with_path(Some(&config_yaml)).unwrap();
+                assert_eq!(cfg_primary_model.openai_model, "google/gemma-4-12b-qat");
+            }));
+
+            for (k, v) in saved {
+                match v {
+                    Some(val) => env::set_var(k, val),
+                    None => env::remove_var(k),
+                }
+            }
+            if let Err(e) = res {
+                std::panic::resume_unwind(e);
+            }
+        });
+    }
 }
 
 mod ai_tests {
@@ -921,5 +991,37 @@ ai_confidence_threshold: 0.95
         assert_eq!(config.rules[0].id, "test_rule");
         assert!(config.ai_enabled);
         assert_eq!(config.ai_confidence_threshold, 0.95);
+    }
+}
+
+mod vision_tests {
+    use iw_core::{EnforcementAction, PiiCategory, VisionShield};
+    use iw_warden::vision::VisionWarden;
+
+    #[tokio::test]
+    async fn test_vision_warden_fails_closed_zeroing_image_bytes() {
+        let warden = VisionWarden;
+        let sample_png = b"\x89PNG\r\n\x1a\nSENSITIVE_SCREENSHOT_BYTES";
+
+        let (redacted, report) = warden
+            .sanitize_image(sample_png, None)
+            .await
+            .expect("VisionWarden stub should succeed with fail-closed zeroed buffer");
+
+        assert_eq!(redacted.len(), sample_png.len());
+        assert!(
+            redacted.iter().all(|&b| b == 0),
+            "VisionWarden must zero out all image bytes in fail-closed stub mode"
+        );
+        assert!(report.is_blocked);
+        assert_eq!(report.sanitized_text, "[VISION_REDACTED_STUB]");
+        assert_eq!(report.redactions.len(), 1);
+        assert_eq!(report.redactions[0].rule_id, "VIS-001");
+        assert!(matches!(
+            report.redactions[0].action,
+            EnforcementAction::Block
+        ));
+        assert!(matches!(report.redactions[0].category, PiiCategory::Other));
+        assert_eq!(report.redactions[0].length, sample_png.len());
     }
 }
