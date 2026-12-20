@@ -89,10 +89,7 @@ pub(crate) async fn check_ml_sidecar(input: &str) -> Result<bool, SovereignError
             };
 
             let response = String::from_utf8_lossy(&buf[..n]);
-            if response.contains("BLOCKED") {
-                return Ok(true);
-            }
-            Ok(false)
+            Ok(response.contains("BLOCKED"))
         }
         _ => {
             warn!(
