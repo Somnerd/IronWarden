@@ -15,9 +15,24 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Configure Cargo PATH
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "/home/somnerd/.cargo/bin" ]; then
+            echo "/home/somnerd/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "/home/somnerd/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" ]; then
+            echo "/home/somnerd/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+          fi
+          echo "LD_LIBRARY_PATH=$HOME/lib:/usr/local/lib:/usr/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
       - name: Set up Rust Toolchain
         run: |
-          rustup default stable
+          if command -v rustup >/dev/null 2>&1; then
+            rustup default stable
+          fi
 
       - name: Rust Cache
         uses: actions/cache@v4
@@ -33,7 +48,7 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run Benchmarks
-        run: cargo bench --workspace
+        run: ./scripts/bench/bench.sh
 
   coverage:
     name: Code Coverage
@@ -42,9 +57,25 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Configure Cargo PATH
+        run: |
+          if [ -d "$HOME/.cargo/bin" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "/home/somnerd/.cargo/bin" ]; then
+            echo "/home/somnerd/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "/home/somnerd/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" ]; then
+            echo "/home/somnerd/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+          fi
+          echo "LD_LIBRARY_PATH=$HOME/lib:/usr/local/lib:/usr/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
       - name: Set up Rust Toolchain
         run: |
-          rustup default stable
+          if command -v rustup >/dev/null 2>&1; then
+            rustup default stable
+            rustup component add llvm-tools-preview
+          fi
 
       - name: Rust Cache
         uses: actions/cache@v4
@@ -60,7 +91,18 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked
+        run: |
+          if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+            cargo install cargo-llvm-cov --locked
+          fi
+
+      - name: Prepare Test Manifests & Models
+        run: ./scripts/setup/setup_models.sh
+
+      - name: Build iw-cli for CLI Tests
+        run: cargo build -p iw-cli
 
       - name: Generate Code Coverage Report
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+        env:
+          WARDEN_NER_MODE: require_hybrid
+        run: cargo llvm-cov --workspace --lib --bins --tests --lcov --output-path lcov.info
