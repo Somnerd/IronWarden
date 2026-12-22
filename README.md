@@ -73,17 +73,30 @@ Point any **OpenAI**, **Anthropic**, or **Ollama/vLLM** SDK client at IronWarden
 
 ## ⚡ Zero-Friction Quickstart
 
-### 1. Run with Docker (1-Command Instant Start)
-Spin up IronWarden in 5 seconds with zero configuration:
+### 1. Run with Docker (Zero-Config Demo Mode)
+The container image defaults to fail-closed production settings (`WARDEN_ENV=production`, `ALLOW_FALLBACK=false`). Pass `ALLOW_FALLBACK=true` for an instant local demo that auto-generates an ephemeral pepper and RS256 Bearer token:
 ```bash
 docker run -d --name ironwarden \
   -p 8080:8080 \
-  -e UPSTREAM_LLM="https://api.openai.com" \
-  -e WARDEN_MODE="hybrid" \
+  -e ALLOW_FALLBACK=true \
+  -e OPENAI_API_KEY="sk-your-key-or-omit-for-ollama" \
   ghcr.io/somnerd/ironwarden:latest
+
+# Retrieve the pre-signed ephemeral Demo Bearer Token printed on startup
+docker logs ironwarden | grep -A 1 "Demo Bearer Token"
+```
+> **Note:** OpenAI requests default to `https://api.openai.com/v1/chat/completions`; override the full endpoint URL with `-e OPENAI_BASE_URL="..."` if needed. For production Docker runs (`ALLOW_FALLBACK=false`, default), supply `WARDEN_PEPPER` (≥32 bytes) and `JWT_PUBLIC_KEY`, or use Docker Compose below.
+
+### 2. Pre-Built Linux Release Binaries (`v1.3.0`)
+Download the release tarball (`ironwarden` gateway + `iw-cli` compliance CLI) directly from [GitHub Releases](https://github.com/Somnerd/IronWarden/releases/latest) and verify its SHA-256 checksum:
+```bash
+curl -fsSLO https://github.com/Somnerd/IronWarden/releases/latest/download/ironwarden-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/Somnerd/IronWarden/releases/latest/download/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar -xzf ironwarden-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-### 2. Verify with Streaming Curl
+### 3. Verify with Streaming Curl
 Send an LLM prompt containing sensitive PII and observe instant streaming token restoration with zero telemetry leakage:
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions \
@@ -98,12 +111,12 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-### 3. Deploy with Docker Compose
+### 4. Deploy with Docker Compose
 ```bash
 docker compose up -d
 ```
 
-### 4. Build & Run from Source
+### 5. Build & Run from Source
 ```bash
 git clone https://github.com/Somnerd/IronWarden.git
 cd IronWarden
@@ -111,8 +124,9 @@ cd IronWarden
 # Optional: Download ONNX NER weights (falls back to high-speed heuristic mode if omitted)
 ./scripts/setup/setup_models.sh
 
-# Run the gateway
+# Run the gateway (set ALLOW_FALLBACK=true in dev if omitting JWT_PUBLIC_KEY)
 export WARDEN_PEPPER=$(openssl rand -hex 16)
+export ALLOW_FALLBACK=true
 cargo run --release -p app
 ```
 
@@ -189,8 +203,12 @@ print(message.content[0].text)
 
 ## 🛡️ Core Capabilities & Invariants
 
-### 1. Real-Time Streaming SSE Token Rehydration
-Unlike standard proxies that buffer the entire response to replace tokens (introducing massive latency and breaking streaming UI), IronWarden implements an **asynchronous SSE sliding-window state machine** (`SseRehydrator`). It dynamically stitches split tokens across partial HTTP chunks in under **1 µs** per chunk (503 ns – 822 ns Criterion median on AMD Ryzen 7 5700X3D).
+### 1. Real-Time Streaming SSE & Structured JSON Rehydration
+Unlike standard proxies that buffer the entire response to replace tokens (introducing massive latency and breaking streaming UI), IronWarden implements an **asynchronous SSE sliding-window state machine** (`SseRehydrator`). It dynamically stitches split tokens across partial HTTP chunks in under **1 µs** per chunk (**163 ns – 322 ns** Criterion median on AMD Ryzen 7 5700X3D).
+
+Structured rehydration covers both streaming SSE and non-streaming responses across:
+- **OpenAI format**: `content`, `reasoning_content`, and JSON-escaped `tool_calls[].function.arguments`.
+- **Anthropic format**: `text`, `thinking`, and nested `tool_use.input` blocks.
 
 ### 2. Hybrid Intelligence PII Shield & ShadowNER
 - **Deterministic Layer (Aho-Corasick + Shannon Entropy Smuggling Defense)**: Ultra-fast compiled regex and entropy heuristics for Credit Cards, SSNs, Emails, Phone Numbers, IBANs, and International IDs (including Greek AMKA/AFM, US, and EU identifiers).
@@ -201,10 +219,15 @@ Unlike standard proxies that buffer the entire response to replace tokens (intro
   - `require_hybrid`: Production fail-closed. Fails fast on gateway startup if ONNX model weights or `libonnxruntime.so` are missing. Recommended for enterprise deployments requiring guaranteed deep learning entity detection.
   - `heuristic`: Lightweight zero-model mode. Forces pure SIMD Aho-Corasick + ShadowNER regex engine (<1 µs latency, zero ONNX/PyTorch dependencies).
 
-### 3. Cryptographic Audit Vault & Strict Fail-Closed Invariants
+### 3. Cryptographic Audit Vault, CLI & Strict Fail-Closed Invariants
 - **AES-256-GCM Encryption**: Prompt and redaction records are encrypted at rest using your cryptographic pepper.
-- **HMAC-SHA256 Hash Chaining**: Every log entry is cryptographically linked to the previous record with continuous full-chain integrity walk verification.
+- **HMAC-SHA256 Hash Chaining**: Every log entry is cryptographically linked to the previous record with continuous full-chain integrity walk verification and TOCTOU-safe `.anchor` validation.
+- **Keyed GDPR Erasure Tombstones**: Cryptographically shredded entries emit keyed `GDPR_HMAC:` tags so right-to-erasure deletions stay verifiable inside the hash chain.
 - **Fail-Closed Security**: If storage fills up or audit logging fails, IronWarden physically halts upstream egress to prevent un-audited data leakage.
+- **Unified Compliance CLI (`iw-cli`)**:
+  - `iw-cli verify --db audit.db`: Verifies full-chain HMAC-SHA256 integrity, archived records, and keyed `GDPR_HMAC:` tombstones.
+  - `iw-cli report --db audit.db`: Generates a Risk Mitigation Report summarizing scanned/blocked prompts and rule trigger frequencies.
+  - `iw-cli migrate-gdpr --db audit.db [--confirm]`: Runs a read-only dry-run inspection (or in-place upgrade with `--confirm`) of legacy pre-v1.3 GDPR `[REDACTED]` tombstones to keyed `GDPR_HMAC:` tags.
 
 ### 4. Turnkey Rule Presets & Identifier Filtering
 Pre-configured rule manifests targeting identifiers referenced across major data privacy frameworks (rule presets targeting HIPAA/GDPR/PCI-DSS identifiers and cryptographic hash-chained audit logs; not a formal regulatory certification):
@@ -216,31 +239,43 @@ Pre-configured rule manifests targeting identifiers referenced across major data
 - **PCI-DSS Identifiers** (`config/rules/rules.yaml`): Primary Account Numbers (PANs) with Luhn validation, CVVs, magnetic stripe track data.
 
 ### 5. Model Context Protocol (MCP) Server
-IronWarden includes a native JSON-RPC 2.0 stdio MCP server for agentic AI architectures (Claude Desktop, Cursor, AI agents) with session isolation and prompt sanitization tools:
+IronWarden includes a native JSON-RPC 2.0 stdio MCP server for agentic AI architectures (Claude Desktop, Cursor, AI agents) with session isolation, HMAC request authentication, and 6 tool methods:
 - `mcp_sanitize_prompt`
 - `mcp_restore_prompt`
+- `mcp_orchestrate`
+- `mcp_ocr_ingest` (native PDF, `.docx` XML, and Tesseract OCR ingestion)
 - `mcp_get_compliance_report`
+- `mcp_halt_system`
+
+### 6. Sovereign RAG Librarian & Production Runtime
+- **SQLite FTS5 + BM25 Policy Retrieval**: Tenant-isolated local knowledge retrieval with tenant-local BM25 IDF scoring (`167.9 µs` at 500 docs; `448.0 µs` at 5,000 docs) over a unified shared SQLite connection pool (audit ledger, sessions, grounding queue, and librarian).
+- **Live Rule Hot-Reload**: Watches the manifest and rules directory every 5 seconds and atomically swaps the compiled `WardenEngine` via `ArcSwap` with zero downtime.
+- **Rate Limiting & Graceful Shutdown**: Enforces true 25 RPS GCRA rate limiting (`burst = 100`) backed by a bounded `moka` cache, and performs clean `SIGINT`/`SIGTERM` session and audit log flushing.
+- **Tiered Deployment Architecture**: Supports standalone and clustered/HA deployments; see [`docs/TIERED_DEPLOYMENT_AND_K8S_OPERATOR.md`](docs/TIERED_DEPLOYMENT_AND_K8S_OPERATOR.md).
 
 ---
 
 ## 📊 Performance Benchmarks
 
-Empirically measured using [Criterion.rs](https://github.com/bheisler/criterion.rs) (100 samples, 1,000+ iterations per sample, 95% confidence intervals) on AMD Ryzen 7 5700X3D (8C/16T, 96MB L3 V-Cache), Linux 6.6 WSL2. All raw data committed in [`benchmarks/raw/criterion_estimates.json`](benchmarks/raw/criterion_estimates.json).
+Empirically measured using [Criterion.rs](https://github.com/bheisler/criterion.rs) (100 samples, 1,000+ iterations per sample, 95% confidence intervals) on AMD Ryzen 7 5700X3D (8C/16T, 96MB L3 V-Cache), Linux 6.6 WSL2. All **27** Criterion micro-benchmark estimates are committed in [`benchmarks/raw/criterion_estimates.json`](benchmarks/raw/criterion_estimates.json).
 
 | Operation / Micro-Benchmark | Median Latency [95% CI] | Architectural Impact |
 | :--- | :---: | :--- |
-| **Streaming SSE Rehydration (no tokens)** | **170.5 ns** [170.3 – 170.7 ns] | Zero-DFA single-pass fast path |
-| **Streaming SSE Rehydration (complete token)** | **207.1 ns** [206.9 – 207.4 ns] | Immediate in-flight substitution |
-| **Streaming SSE Rehydration (split token across chunks)** | **324.4 ns** [324.1 – 324.7 ns] | Sub-microsecond multi-chunk state machine |
-| **Streaming SSE Rehydration (20-chunk OpenAI stream)** | **22.25 µs** [22.20 – 22.27 µs] | End-to-end 20-chunk SSE byte framing |
-| **AES-256-GCM Hardware Decryption** | **776.1 ns** [775.5 – 776.6 ns] | Inline hardware AES-NI decryption |
-| **AES-256-GCM Hardware Encryption** | **837.3 ns** [824.9 – 841.4 ns] | Inline hardware AES-NI encryption |
-| **Token Restoration (Aho-Corasick SIMD)** | **119.0 µs** [118.7 – 120.1 µs] | 3.7x faster than regex (434.7 µs) |
-| **ShadowNER Multi-Track Scan** | **6.75 µs** [6.74 – 6.76 µs] | Bounded local window + multi-track heuristics |
-| **Librarian SQLite FTS5 + BM25 (500 docs)** | **167.9 µs** [167.5 – 168.3 µs] | Indexed tenant-isolated retrieval |
-| **Librarian SQLite FTS5 + BM25 (5,000 docs)** | **453.6 µs** [452.6 – 455.4 µs] | Sub-millisecond policy retrieval at 5k docs |
-| **Lock-Free Atomic Metric Record** | **1.79 ns** [1.78 – 1.80 ns] | Zero lock contention telemetry |
-| **Prometheus Exposition Render** | **280.1 ns** [279.9 – 282.4 ns] | Near-zero overhead monitoring |
+| **Streaming SSE Rehydration (no tokens)** | **163.3 ns** [163.2 – 163.5 ns] | Zero-DFA single-pass fast path |
+| **Streaming SSE Rehydration (complete token)** | **199.4 ns** [199.2 – 199.7 ns] | Immediate in-flight substitution |
+| **Streaming SSE Rehydration (split token across chunks)** | **321.7 ns** [321.5 – 322.0 ns] | Sub-microsecond multi-chunk state machine |
+| **Streaming SSE Rehydration (20-chunk OpenAI stream)** | **22.21 µs** [22.20 – 22.23 µs] | End-to-end 20-chunk SSE byte framing |
+| **AES-256-GCM Hardware Decryption** | **758.6 ns** [758.1 – 759.4 ns] | Inline hardware AES-NI decryption |
+| **AES-256-GCM Hardware Encryption** | **794.8 ns** [794.4 – 795.8 ns] | Inline hardware AES-NI encryption |
+| **Prompt Sanitization (clean fast path)** | **10.80 µs** [10.77 – 10.81 µs] | `RegexSet` fast-reject + zero-clone normalization |
+| **Prompt Sanitization (regex + dict + ShadowNER)** | **22.95 µs** [22.90 – 23.01 µs] | End-to-end heuristic PII scrubbing |
+| **Token Restoration (Aho-Corasick SIMD)** | **117.6 µs** [117.3 – 118.1 µs] | 3.7x faster than regex (432.7 µs) |
+| **ShadowNER Multi-Track Scan** | **6.58 µs** [6.57 – 6.58 µs] | Bounded local window + multi-track heuristics |
+| **ShadowNER Span Validation (~20 KB doc)** | **785.5 µs** [784.6 – 787.5 µs] | Bounded local geographic window |
+| **Librarian SQLite FTS5 + BM25 (500 docs)** | **167.9 µs** [167.6 – 168.6 µs] | Indexed tenant-isolated retrieval |
+| **Librarian SQLite FTS5 + BM25 (5,000 docs)** | **448.0 µs** [445.0 – 450.5 µs] | Sub-millisecond policy retrieval at 5k docs |
+| **Lock-Free Atomic Metric Record** | **1.78 ns** [1.77 – 1.78 ns] | Zero lock contention telemetry |
+| **Prometheus Exposition Render** | **273.7 ns** [273.5 – 273.8 ns] | Near-zero overhead monitoring |
 
 ### 🎯 Detection Accuracy & Recall Scorecard
 
@@ -280,7 +315,7 @@ Visit **`http://localhost:3000`** (admin/admin) to view real-time gateway traffi
 
 ## 🧪 Testing & Verification
 
-IronWarden maintains a comprehensive multi-tier test suite including multi-crate Rust unit and integration tests, deterministic adversarial/torture suites, and Python black-box E2E suites.
+IronWarden `v1.3.0` maintains **231** Rust workspace unit/integration tests (plus **4** `#[ignore]` hardware/ORT release tests), **113** Python black-box E2E tests, and **27** Criterion micro-benchmarks.
 
 See [`tests/README.md`](tests/README.md) for full test documentation and execution instructions:
 ```bash
@@ -288,10 +323,13 @@ See [`tests/README.md`](tests/README.md) for full test documentation and executi
 cargo test -p iw-integration-tests
 
 # Run all workspace unit & integration tests with fail-closed hybrid NER
-WARDEN_NER_MODE=require_hybrid cargo test --workspace
+WARDEN_NER_MODE=require_hybrid cargo test --workspace --release
 
 # Run Python black-box E2E test suite
 pytest tests/e2e/ -v
+
+# Run Criterion benchmarks and export estimates JSON
+./scripts/bench/bench.sh
 ```
 
 ---
