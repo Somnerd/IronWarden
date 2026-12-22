@@ -24,7 +24,8 @@ echo ""
 # Ensure release build for accurate measurements
 echo -e "${BOLD}▶ Running Criterion Benchmarks across all crates...${RESET}\n"
 
-cargo bench --workspace -- --verbose
+cargo bench -p iw-warden --bench engine_benchmark --bench ner_benchmark -- --verbose
+cargo bench -p iw_worker --bench grounding_benchmark --bench proxy_benchmark --bench librarian_benchmark -- --verbose
 
 echo ""
 echo -e "${GREEN}${BOLD}✔ Benchmark execution complete!${RESET}"

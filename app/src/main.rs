@@ -1,6 +1,5 @@
 use iw_core::SovereignError;
 use mcp::StdioMcpServer;
-use secrecy::ExposeSecret;
 use std::sync::Arc;
 use std::time::Duration;
 use warden::{GlobalConfig, WardenConfig};
@@ -57,8 +56,42 @@ impl iw_core::GroundingShield for DynamicShield {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::warn!("SIGINT received. Initiating graceful shutdown...");
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::warn!("SIGTERM received. Initiating graceful shutdown...");
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to install SIGTERM handler: {}", e);
+            }
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::warn!("SIGINT received. Initiating graceful shutdown...");
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async_main());
+    // Bound teardown so a blocking tokio::io::stdin() reader in hybrid/mcp
+    // mode cannot hang exit indefinitely when the parent keeps stdin open.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    result
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     // 0. Load dotenvy configuration unless running in test mode
     if std::env::var("WARDEN_ENV").as_deref() != Ok("test") {
         dotenvy::dotenv().ok();
@@ -122,7 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_writer(std::io::stderr)
             .init();
     }
-    tracing::info!("Initializing IronWarden V1.3 - Sovereign Standalone Appliance");
+    tracing::info!(
+        "Initializing IronWarden v{} - Sovereign Standalone Appliance",
+        env!("CARGO_PKG_VERSION")
+    );
 
     // 1b. FIPS 140-2/3 Readiness (WP #87)
     iw_core::fips::FipsValidator::verify_readiness()?;
@@ -132,46 +168,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_url = global_config.openai_base_url.clone();
 
     // 3. Security & Rules
-    let global_pepper = match global_config.warden_pepper.clone() {
+    let global_pepper = Arc::new(match global_config.warden_pepper.clone() {
         Some(p) => secrecy::SecretVec::new(p),
         None => secrecy::SecretVec::new(vec![0u8; 32]),
-    };
-    let pepper_raw = global_pepper.expose_secret().clone();
+    });
 
     let config_path = global_config.warden_manifest_path.clone();
 
     // --- PERFORMANCE FIX: Initialize heavy AI engine in a blocking task ---
     let config_path_clone = config_path.clone();
-    let pepper_init = secrecy::SecretVec::new(pepper_raw.clone());
-    let initial_engine = iw_core::executor::BlockingExecutor::spawn_blocking(
-        move || -> Result<_, SovereignError> {
-            let (config, warnings) = WardenConfig::from_manifest(&config_path_clone)?;
+    let pepper_init = Arc::clone(&global_pepper);
+    let initial_engine = tokio::task::spawn_blocking(move || -> Result<_, SovereignError> {
+        let (config, warnings) = WardenConfig::from_manifest(&config_path_clone)?;
 
-            if !warnings.is_empty() {
-                tracing::warn!("Configuration Warnings:");
-                for w in &warnings {
-                    tracing::warn!(" - {}", w);
-                }
-                use std::io::IsTerminal;
-                if std::io::stdin().is_terminal() {
-                    println!("WARNING: Some rules failed to load. Proceed anyway? [y/N]");
-                    let mut input = String::new();
-                    std::io::stdin().read_line(&mut input).unwrap();
-                    if input.trim().to_lowercase() != "y" {
-                        return Err(SovereignError::ConfigError(
-                            "Boot aborted by user due to invalid rules.".into(),
-                        ));
-                    }
-                } else {
+        if !warnings.is_empty() {
+            tracing::warn!("Configuration Warnings:");
+            for w in &warnings {
+                tracing::warn!(" - {}", w);
+            }
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                println!("WARNING: Some rules failed to load. Proceed anyway? [y/N]");
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input).unwrap();
+                if input.trim().to_lowercase() != "y" {
                     return Err(SovereignError::ConfigError(
-                        "Boot aborted due to invalid rules in non-interactive mode.".into(),
+                        "Boot aborted by user due to invalid rules.".into(),
                     ));
                 }
+            } else {
+                return Err(SovereignError::ConfigError(
+                    "Boot aborted due to invalid rules in non-interactive mode.".into(),
+                ));
             }
+        }
 
-            config.compile_engine(&pepper_init)
-        },
-    )
+        config.compile_engine(&pepper_init)
+    })
     .await
     .map_err(|e| SovereignError::InternalError(format!("Initialization task panicked: {}", e)))??;
 
@@ -204,10 +237,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Hot-reload background task
     let hot_reload_shield = dynamic_shield.clone();
     let hot_reload_path = config_path.clone();
-    let hot_reload_pepper_raw = pepper_raw.clone();
-    tokio::spawn(async move {
+    let hot_reload_pepper = Arc::clone(&global_pepper);
+    let hot_reload_handle = tokio::spawn(async move {
         let get_latest_modified = |path: String| async move {
-            iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let mut latest = std::time::SystemTime::UNIX_EPOCH;
                 if let Ok(metadata) = std::fs::metadata(&path) {
                     if let Ok(modified) = metadata.modified() {
@@ -253,23 +286,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if current_modified > last_modified {
                 tracing::info!("Detected file modification in config regions directory. Hot-reloading WardenEngine...");
                 let hot_reload_path_inner = hot_reload_path.clone();
-                let pepper_inner = secrecy::SecretVec::new(hot_reload_pepper_raw.clone());
-                let reload_result =
-                    iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                        if let Ok((new_config, warnings)) =
-                            WardenConfig::from_manifest(&hot_reload_path_inner)
-                        {
-                            if !warnings.is_empty() {
-                                tracing::warn!("Hot-reload Configuration Warnings:");
-                                for w in &warnings {
-                                    tracing::warn!(" - {}", w);
-                                }
+                let pepper_inner = Arc::clone(&hot_reload_pepper);
+                let reload_result = tokio::task::spawn_blocking(move || {
+                    if let Ok((new_config, warnings)) =
+                        WardenConfig::from_manifest(&hot_reload_path_inner)
+                    {
+                        if !warnings.is_empty() {
+                            tracing::warn!("Hot-reload Configuration Warnings:");
+                            for w in &warnings {
+                                tracing::warn!(" - {}", w);
                             }
-                            return new_config.compile_engine(&pepper_inner);
                         }
-                        Err(iw_core::SovereignError::ConfigError("Reload failed".into()))
-                    })
-                    .await;
+                        return new_config.compile_engine(&pepper_inner);
+                    }
+                    Err(iw_core::SovereignError::ConfigError("Reload failed".into()))
+                })
+                .await;
 
                 if let Ok(Ok(new_engine)) = reload_result {
                     hot_reload_shield.engine.store(Arc::new(new_engine));
@@ -280,56 +312,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Sequential SQLite database initialization to prevent concurrent CREATE TABLE locks
-    {
-        let conn = rusqlite::Connection::open(&audit_db_path)?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA secure_delete = ON;
-            CREATE TABLE IF NOT EXISTS search_jobs (
-                id TEXT PRIMARY KEY,
-                username TEXT,
-                thread_id TEXT,
-                query BLOB,
-                sealed_query BLOB,
-                result BLOB,
-                status TEXT DEFAULT 'pending',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                username TEXT PRIMARY KEY,
-                session_data TEXT,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-            ",
-        )?;
-    }
+    // Shared SQLite connection pool and schema bootstrap (#246)
+    let sqlite_pool = worker::sqlite_pool::create_shared_pool(&audit_db_path, 15)?;
 
-    let queue = Arc::new(worker::GroundingQueue::new(
+    let queue = Arc::new(worker::GroundingQueue::with_pool(
         audit_db_path.clone(),
-        &global_pepper,
+        sqlite_pool.clone(),
+        Arc::clone(&global_pepper),
         Some(shield.clone()),
         Some(grounding_shield.clone()),
     )?);
-    let session_manager = worker::LocalSessionManager::new(audit_db_path.clone(), &global_pepper)?;
-
-    // ... rest of hot-reload block ...
+    let session_manager = worker::LocalSessionManager::with_pool(
+        audit_db_path.clone(),
+        sqlite_pool.clone(),
+        Arc::clone(&global_pepper),
+    )?;
+    let shutdown_session_manager = session_manager.clone();
 
     let storage = Arc::new(
-        worker::WorkerStorage::new(
+        worker::WorkerStorage::with_pool(
             &audit_db_path,
             &knowledge_path,
-            global_pepper,
+            Arc::clone(&global_pepper),
+            sqlite_pool,
             Some((*queue).clone()),
             remote_forwarder,
         )
         .await?,
     );
 
-    let router = Arc::new(worker::OpenAIGateway::new(api_key, base_url));
+    let router = Arc::new(worker::OpenAIGateway::with_model(
+        api_key,
+        base_url,
+        global_config.openai_model.clone(),
+    ));
 
     // 6. Initialize Parallel Control Planes (MCP + Bridge)
     tracing::info!(
@@ -337,7 +353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         deployment_profile.to_uppercase()
     );
 
-    let mcp_handle = if deployment_profile == "hybrid" || deployment_profile == "mcp" {
+    let mut mcp_handle = if deployment_profile == "hybrid" || deployment_profile == "mcp" {
         let mcp_server = StdioMcpServer::new(
             shield.clone(),
             storage.clone(),
@@ -391,7 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 
-    let bridge_handle = if deployment_profile == "hybrid" || deployment_profile == "bridge" {
+    let mut bridge_handle = if deployment_profile == "hybrid" || deployment_profile == "bridge" {
         let bridge_state = Arc::new(worker::BridgeState {
             shield: shield.clone(),
             grounding_shield: grounding_shield.clone(),
@@ -401,6 +417,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             jwt_public_key,
             ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(100)),
             metrics: Arc::new(worker::GatewayMetrics::new()),
+            http_client: worker::BridgeState::default_http_client(),
+            pinned_clients: worker::BridgeState::default_pinned_clients(),
         });
 
         let bridge_port = global_config.bridge_port.clone();
@@ -434,33 +452,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("IronWarden Forge ignited. Active Control Planes ready.");
 
+    let mut mcp_exited = mcp_handle.is_none();
+    let mut bridge_exited = bridge_handle.is_none();
+
     // 9. Process Signal Handling
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::warn!("SIGINT received. Initiating graceful shutdown...");
+        _ = shutdown_signal() => {
             let _ = shutdown_tx.send(());
         },
         _ = async {
-            if let Some(h) = mcp_handle {
-                h.await
+            if let Some(h) = mcp_handle.as_mut() {
+                let _ = h.await;
             } else {
-                std::future::pending::<Result<(), tokio::task::JoinError>>().await
+                std::future::pending::<()>().await;
             }
         } => {
+            mcp_exited = true;
             tracing::error!("MCP Control Plane terminated unexpectedly.");
+            let _ = shutdown_tx.send(());
         },
         _ = async {
-            if let Some(h) = bridge_handle {
-                h.await
+            if let Some(h) = bridge_handle.as_mut() {
+                let _ = h.await;
             } else {
-                std::future::pending::<Result<(), tokio::task::JoinError>>().await
+                std::future::pending::<()>().await;
             }
         } => {
+            bridge_exited = true;
             tracing::error!("Bridge Control Plane terminated unexpectedly.");
         },
     }
 
+    hot_reload_handle.abort();
+    let _ = hot_reload_handle.await;
+
+    if !mcp_exited {
+        if let Some(h) = mcp_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+    if !bridge_exited {
+        if let Some(mut h) = bridge_handle.take() {
+            if tokio::time::timeout(Duration::from_secs(1), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+    }
+
     queue.shutdown().await;
+    if let Err(e) = shutdown_session_manager.flush_to_db().await {
+        tracing::error!("Failed to flush sessions during shutdown: {}", e);
+    }
+    storage.shutdown().await;
+
+    drop(router);
+    drop(storage);
+    drop(queue);
+    drop(shield);
+    drop(grounding_shield);
+    drop(dynamic_shield);
+
     tracing::info!("IronWarden shutting down. Sessions persisted in local SQLite ledger.");
     Ok(())
 }

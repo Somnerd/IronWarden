@@ -1,5 +1,6 @@
-use dashmap::DashMap;
+use crate::sqlite_pool::create_shared_pool;
 use iw_core::{AadCipher, SovereignError};
+use moka::sync::Cache;
 use r2d2_sqlite::SqliteConnectionManager;
 use redis::AsyncCommands;
 use rusqlite::ErrorCode;
@@ -10,6 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
 use uuid::Uuid;
+
+const QUEUE_ENCRYPTION_SALT: &[u8] = b"warden-v1-queue-encryption";
 
 /// Represents the job payload for consolidated storage.
 #[derive(Serialize, Deserialize, Debug)]
@@ -50,7 +53,8 @@ pub struct GroundingQueue {
     #[doc(hidden)]
     pub rx: flume::Receiver<(String, String, Vec<u8>)>,
     db_tx: flume::Sender<DbCommand>,
-    results: Arc<DashMap<String, (String, Vec<u8>)>>,
+    results: Cache<String, (String, Vec<u8>)>,
+    worker_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 pub(crate) async fn get_redis_con(
@@ -72,42 +76,18 @@ impl GroundingQueue {
         shield: Option<Arc<dyn iw_core::PiiShield + Send + Sync>>,
         grounding_shield: Option<Arc<dyn iw_core::GroundingShield + Send + Sync>>,
     ) -> Result<Self, SovereignError> {
-        let manager = SqliteConnectionManager::file(&db_path).with_init(|c| {
-            c.busy_timeout(std::time::Duration::from_millis(10000))?;
-            c.execute_batch(
-                "
-                    PRAGMA journal_mode = WAL; 
-                    PRAGMA synchronous = NORMAL;
-                    PRAGMA secure_delete = ON;
-                ",
-            )?;
-            Ok(())
-        });
+        let pool = create_shared_pool(&db_path, 15)?;
+        let pepper = Arc::new(SecretVec::new(pepper.expose_secret().to_vec()));
+        Self::with_pool(db_path, pool, pepper, shield, grounding_shield)
+    }
 
-        let pool = r2d2::Pool::builder()
-            .max_size(15)
-            .build(manager)
-            .map_err(|e| {
-                SovereignError::StorageError(format!("Failed to create connection pool: {}", e))
-            })?;
-
-        let conn = pool.get().map_err(|e| {
-            SovereignError::StorageError(format!("Failed to get connection from pool: {}", e))
-        })?;
-
-        conn.execute_batch("
-            CREATE TABLE IF NOT EXISTS search_jobs (
-                id TEXT PRIMARY KEY, 
-                username TEXT, 
-                thread_id TEXT, 
-                query BLOB, 
-                sealed_query BLOB, -- DEPRECATED (V-14 Fix): Column remains for schema compatibility but is no longer used.
-                result BLOB,
-                status TEXT DEFAULT 'pending',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-        ").map_err(|e| SovereignError::StorageError(format!("Failed to initialize Grounding table: {}", e)))?;
-
+    pub fn with_pool(
+        db_path: String,
+        pool: r2d2::Pool<SqliteConnectionManager>,
+        pepper: Arc<SecretVec<u8>>,
+        shield: Option<Arc<dyn iw_core::PiiShield + Send + Sync>>,
+        grounding_shield: Option<Arc<dyn iw_core::GroundingShield + Send + Sync>>,
+    ) -> Result<Self, SovereignError> {
         let redis_url = std::env::var("REDIS_URL").ok();
         let redis_client = redis_url.and_then(|url| redis::Client::open(url).ok());
         if redis_client.is_some() {
@@ -119,7 +99,7 @@ impl GroundingQueue {
 
         let pool_clone = pool.clone();
         let tx_clone = tx.clone();
-        iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             if let Ok(conn) = pool_clone.get() {
                 if let Ok(mut stmt) = conn.prepare("SELECT id, username, query FROM search_jobs WHERE status = 'pending' ORDER BY created_at ASC") {
                     if let Ok(mut rows) = stmt.query([]) {
@@ -160,7 +140,7 @@ impl GroundingQueue {
                 {
                     let to_write = std::mem::take(&mut batch);
                     let pool_c = pool_writer.clone();
-                    let res = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+                    let res = tokio::task::spawn_blocking(move || {
                         let mut conn = pool_c.get().map_err(|e| format!("Pool error: {}", e))?;
                         let tx = conn.transaction().map_err(|e| format!("Transaction error: {}", e))?;
                         {
@@ -202,9 +182,14 @@ impl GroundingQueue {
             }
         });
 
+        let results = Cache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(3600))
+            .build();
+
         let queue = Self {
             db_path,
-            pepper: Arc::new(SecretVec::new(pepper.expose_secret().to_vec())),
+            pepper,
             pool,
             shield,
             grounding_shield,
@@ -212,16 +197,28 @@ impl GroundingQueue {
             tx,
             rx,
             db_tx,
-            results: Arc::new(DashMap::new()),
+            results,
+            worker_handle: Arc::new(std::sync::Mutex::new(None)),
         };
 
         Ok(queue)
     }
 
+    #[doc(hidden)]
+    pub fn invalidate_cached_result(&self, job_id: &str) {
+        self.results.invalidate(job_id);
+    }
+
+    #[doc(hidden)]
+    pub fn cached_result_count(&self) -> u64 {
+        self.results.run_pending_tasks();
+        self.results.entry_count()
+    }
+
     /// Spawns a background worker to process enqueued search jobs.
     pub fn spawn_worker(&self, librarian: Arc<crate::librarian::LocalLibrarian>) {
         let queue = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 if let Err(e) = queue.process_next_job(librarian.clone()).await {
                     if !matches!(e, SovereignError::DatabaseBusy(_)) {
@@ -230,6 +227,11 @@ impl GroundingQueue {
                 }
             }
         });
+        if let Ok(mut guard) = self.worker_handle.lock() {
+            if let Some(prev) = guard.replace(handle) {
+                prev.abort();
+            }
+        }
     }
 
     /// Processes the next job in the queue (exposed for testing and orchestration).
@@ -242,9 +244,7 @@ impl GroundingQueue {
         // --- HA FIX (WP 90): Poll Redis first for distributed jobs ---
         if let Some(ref client) = self.redis_client {
             if let Some(mut con) = get_redis_con(client).await {
-                // RPOP from global queue
                 if let Ok(Some(job_id)) = con.rpop::<_, Option<String>>("iw:sb:queue", None).await {
-                    // Fetch job details from Redis hash (to support cross-node processing)
                     let redis_key = format!("iw:sb:job:{}", job_id);
                     if let Ok(data) = con.hgetall::<_, HashMap<String, Vec<u8>>>(&redis_key).await {
                         if !data.is_empty() {
@@ -262,50 +262,35 @@ impl GroundingQueue {
         }
 
         if job.is_none() {
-            // Use the lock-free ring buffer for local queue
             if self.redis_client.is_some() {
-                // If Redis is enabled, don't block forever to allow periodic Redis polling
                 if let Ok(local_job) =
                     tokio::time::timeout(Duration::from_secs(2), self.rx.recv_async()).await
                 {
                     if let Ok(j) = local_job {
                         job = Some(j);
                     } else {
-                        // Channel is disconnected, wait a bit to avoid hot loops
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 }
+            } else if let Ok(j) = self.rx.recv_async().await {
+                job = Some(j);
             } else {
-                // No Redis, block indefinitely until a new local job arrives
-                if let Ok(j) = self.rx.recv_async().await {
-                    job = Some(j);
-                } else {
-                    // Channel disconnected
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
 
         if let Some((id, username, encrypted_sanitized)) = job {
-            // 1. Decrypt Queries using centralized AadCipher (WP-98)
-            let pepper = self.pepper.clone();
-            let username_clone = username.clone();
-            let decrypted_bytes = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                AadCipher::decrypt(
-                    &encrypted_sanitized,
-                    &username_clone,
-                    pepper.expose_secret(),
-                    b"warden-v1-queue-encryption",
-                )
-            })
-            .await
-            .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
+            // 1. Decrypt query inline using centralized AadCipher (WP-98)
+            let decrypted_bytes = AadCipher::decrypt(
+                &encrypted_sanitized,
+                &username,
+                self.pepper.expose_secret(),
+                QUEUE_ENCRYPTION_SALT,
+            )?;
             let sanitized_query = String::from_utf8(decrypted_bytes)
                 .map_err(|_| SovereignError::InternalError("Invalid UTF-8 in job data".into()))?;
 
-            // 2. Perform Search (RAG)
-            // --- SECURITY FIX (V-14 / WP-97): RAW Query Side-Channel REMOVED ---
-            // Grounding now uses exclusively the sanitized query to prevent PII leakage into the RAG pipeline.
+            // 2. Perform Search (RAG) using exclusively sanitized query (V-14)
             info!(job_id = %id, user = %username, "Processing Grounding job (Sanitized Grounding)...");
             let results = librarian
                 .retrieve_policy_context(&sanitized_query, &username, 3)
@@ -332,19 +317,13 @@ impl GroundingQueue {
                 scrubbed_results.join("\n---\n")
             };
 
-            // 3. Encrypt Result using centralized AadCipher (WP-98)
-            let pepper_clone = self.pepper.clone();
-            let username_clone = username.clone();
-            let encrypted_result = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                AadCipher::encrypt(
-                    consolidated_result.as_bytes(),
-                    &username_clone,
-                    pepper_clone.expose_secret(),
-                    b"warden-v1-queue-encryption",
-                )
-            })
-            .await
-            .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
+            // 3. Encrypt result inline using centralized AadCipher (WP-98)
+            let encrypted_result = AadCipher::encrypt(
+                consolidated_result.as_bytes(),
+                &username,
+                self.pepper.expose_secret(),
+                QUEUE_ENCRYPTION_SALT,
+            )?;
 
             // 4. Update DB (and Redis if HA)
             if let Some(ref client) = self.redis_client {
@@ -371,7 +350,6 @@ impl GroundingQueue {
     }
 
     /// Enqueues a job into the local SQLite-backed queue.
-    /// --- SECURITY FIX (V-14 / WP-97): Removed sealed_query parameter ---
     pub async fn enqueue(
         &self,
         sanitized_query: String,
@@ -382,20 +360,13 @@ impl GroundingQueue {
         let session_id = format!("SB-SESSION:{}:{}", username, thread_id);
         let job_id = format!("{}:{}", session_id, Uuid::new_v4());
 
-        // Encrypt sanitized query using centralized AadCipher (WP-98)
-        let pepper = self.pepper.clone();
-        let username_clone = username.clone();
-        let sanitized_query_clone = sanitized_query.clone();
-        let encrypted_sanitized = iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-            AadCipher::encrypt(
-                sanitized_query_clone.as_bytes(),
-                &username_clone,
-                pepper.expose_secret(),
-                b"warden-v1-queue-encryption",
-            )
-        })
-        .await
-        .map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??;
+        // Encrypt sanitized query inline using centralized AadCipher (WP-98)
+        let encrypted_sanitized = AadCipher::encrypt(
+            sanitized_query.as_bytes(),
+            &username,
+            self.pepper.expose_secret(),
+            QUEUE_ENCRYPTION_SALT,
+        )?;
 
         // --- HA FIX (WP 90): Push to Redis for distributed processing ---
         if let Some(ref client) = self.redis_client {
@@ -444,6 +415,11 @@ impl GroundingQueue {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+        let handle = self.worker_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            h.abort();
+            let _ = h.await;
+        }
         info!("GroundingQueue: Shutdown complete. All jobs successfully persisted.");
     }
 
@@ -455,11 +431,8 @@ impl GroundingQueue {
     ) -> Result<Option<String>, SovereignError> {
         let job_id_str = job_id.to_string();
 
-        // --- MEMORY CACHE (Zero Latency) ---
-        let mut redis_data: Option<(String, Vec<u8>)> = None;
-        if let Some(res) = self.results.get(job_id) {
-            redis_data = Some((res.0.clone(), res.1.clone()));
-        }
+        // --- MEMORY CACHE (Bounded Moka Cache) ---
+        let mut redis_data: Option<(String, Vec<u8>)> = self.results.get(job_id);
 
         // --- HA FIX (WP 90): Check Redis first for result ---
         if redis_data.is_none() {
@@ -488,7 +461,7 @@ impl GroundingQueue {
             Some(d)
         } else {
             let pool = self.pool.clone();
-            iw_core::executor::BlockingExecutor::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let conn = pool.get().map_err(|e| SovereignError::InternalError(format!("Pool error: {}", e)))?;
                 let mut stmt = conn.prepare("SELECT username, result FROM search_jobs WHERE id = ?1 AND status = 'complete'").map_err(|e| SovereignError::StorageError(e.to_string()))?;
                 let mut rows = stmt.query([job_id_str]).map_err(|e| {
@@ -508,7 +481,6 @@ impl GroundingQueue {
             }).await.map_err(|e| SovereignError::InternalError(format!("Blocking task failed: {}", e)))??
         };
 
-        let pepper = self.pepper.clone();
         match result_data {
             Some((username, data)) => {
                 if !is_admin && username != requester {
@@ -520,23 +492,14 @@ impl GroundingQueue {
                     return Ok(None);
                 }
 
-                let decrypted_string =
-                    iw_core::executor::BlockingExecutor::spawn_blocking(move || {
-                        // Decrypt result using centralized AadCipher (WP-98)
-                        let decrypted_bytes = AadCipher::decrypt(
-                            &data,
-                            &username,
-                            pepper.expose_secret(),
-                            b"warden-v1-queue-encryption",
-                        )?;
-
-                        String::from_utf8(decrypted_bytes)
-                            .map_err(|e| SovereignError::InternalError(e.to_string()))
-                    })
-                    .await
-                    .map_err(|e| {
-                        SovereignError::InternalError(format!("Blocking task failed: {}", e))
-                    })??;
+                let decrypted_bytes = AadCipher::decrypt(
+                    &data,
+                    &username,
+                    self.pepper.expose_secret(),
+                    QUEUE_ENCRYPTION_SALT,
+                )?;
+                let decrypted_string = String::from_utf8(decrypted_bytes)
+                    .map_err(|e| SovereignError::InternalError(e.to_string()))?;
 
                 Ok(Some(decrypted_string))
             }

@@ -1,16 +1,19 @@
 use super::{map_error, BridgeState, SearchRequest};
+use crate::proxy::{authenticate_claims, authenticate_with_session, AuthPolicy};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
-use iw_core::crypto::JwtVerifier;
-use iw_core::SovereignError;
-use secrecy::ExposeSecret;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+const SEARCH_AUTH_POLICY: AuthPolicy<'static> = AuthPolicy {
+    require_strict_aud_iss: true,
+    required_roles: &["admin", "privileged_search"],
+};
 
 #[derive(Serialize)]
 pub struct EnqueueResponse<'a> {
@@ -24,65 +27,25 @@ pub async fn handle_enqueue(
     headers: HeaderMap,
     Json(payload): Json<SearchRequest>,
 ) -> impl IntoResponse {
-    // 1. Authenticate & Verify Identity (JWT)
-    let auth_header = headers
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h: &str| h.strip_prefix("Bearer "));
-
-    let token = match auth_header {
-        Some(t) => t,
-        None => return (StatusCode::UNAUTHORIZED, "Missing Bearer Token").into_response(),
+    // 1. Authenticate, verify strict JWT audience/issuer + RBAC, and fetch local session
+    let auth = match authenticate_with_session(
+        &headers,
+        &state.jwt_public_key,
+        &state.session_manager,
+        &SEARCH_AUTH_POLICY,
+    )
+    .await
+    {
+        Ok(a) => a,
+        Err((status, msg)) => return (status, msg).into_response(),
     };
 
-    // --- SECURITY FIX (Section 3.3 / Finding B.3): RS256 Decoupled Verification ---
-    let aud = match std::env::var("WARDEN_JWT_AUDIENCE") {
-        Ok(v) => v,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "WARDEN_JWT_AUDIENCE environment variable is strictly required. Refusing to boot with default fallbacks.").into_response(),
-    };
-    let iss = match std::env::var("WARDEN_JWT_ISSUER") {
-        Ok(v) => v,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "WARDEN_JWT_ISSUER environment variable is strictly required. Refusing to boot with default fallbacks.").into_response(),
-    };
-
-    let token_data =
-        match JwtVerifier::verify(token, state.jwt_public_key.expose_secret(), &aud, &iss) {
-            Ok(claims) => claims,
-            Err(SovereignError::UnauthorizedAccess(msg)) => {
-                return (StatusCode::UNAUTHORIZED, msg).into_response()
-            }
-            Err(e) => return map_error(e).into_response(),
-        };
-
-    let has_required_role = token_data.roles.contains(&"admin".to_string())
-        || token_data.roles.contains(&"privileged_search".to_string());
-    if !has_required_role {
-        tracing::error!(
-            "RBAC Enforcement Failure: {} lacks required roles",
-            token_data.sub
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            "Insufficient privileges. Requires 'admin' or 'privileged_search' role.",
-        )
-            .into_response();
-    }
-
-    let username = token_data.sub.clone();
-
-    // 2. Local Session Retrieval
-    let user_context = match state.session_manager.get_session(&username).await {
-        Ok(ctx) => ctx,
-        Err(e) => return map_error(e).into_response(),
-    };
-
-    // 3. Scrub PII from the query using the isolated context
-    let report_result = state
+    // 2. Scrub PII from the query using the isolated session context
+    let report = match state
         .shield
-        .sanitize_prompt(&payload.query, Some(&user_context))
-        .await;
-
-    let report = match report_result {
+        .sanitize_prompt(&payload.query, Some(&auth.session))
+        .await
+    {
         Ok(r) => r,
         Err(e) => return map_error(e).into_response(),
     };
@@ -90,7 +53,7 @@ pub async fn handle_enqueue(
     // --- SECURITY FIX: Log to Audit Ledger ---
     if let Err(e) = state
         .storage
-        .log_audit_event(&report, &payload.query, &username)
+        .log_audit_event(&report, &payload.query, &auth.username)
         .await
     {
         tracing::error!(
@@ -108,28 +71,23 @@ pub async fn handle_enqueue(
         .into_response();
     }
 
-    // 4. Persist updated session state
+    // 3. Persist updated session state
     if let Err(e) = state
         .session_manager
-        .save_session(&username, &user_context)
+        .save_session(&auth.username, &auth.session)
         .await
     {
-        tracing::error!("Failed to save session for {}: {}", username, e);
+        tracing::error!("Failed to save session for {}: {}", auth.username, e);
     }
 
-    // 5. Delegate to Storage & Queue
+    // 4. Delegate to Storage & Queue (V-14 / WP-97: enqueue sanitized query only)
     tracing::info!(
         "PII Scrubbed for {}: replaced {} terms",
-        username,
+        auth.username,
         report.token_map.len()
     );
 
     let options = payload.options.unwrap_or_default();
-
-    // --- SECURITY ENFORCEMENT (V-14 / WP-97): Enqueue ONLY sanitized text ---
-    // To maintain 100% compliance with the Leak-Proof Routing mandate, raw queries are
-    // dropped immediately after auditing. Side-channels for raw query grounding are strictly
-    // prohibited as they bypass the core security boundary.
     state
         .metrics
         .requests_enqueue
@@ -143,7 +101,12 @@ pub async fn handle_enqueue(
 
     match state
         .queue
-        .enqueue(report.sanitized_text, options, payload.thread_id, username)
+        .enqueue(
+            report.sanitized_text,
+            options,
+            payload.thread_id,
+            auth.username,
+        )
         .await
     {
         Ok(job_id) => (
@@ -171,62 +134,14 @@ pub async fn handle_get_result(
         .metrics
         .requests_get_result
         .fetch_add(1, Ordering::Relaxed);
-    let auth_header = headers
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h: &str| h.strip_prefix("Bearer "));
 
-    let token = match auth_header {
-        Some(t) => t,
-        None => return (StatusCode::UNAUTHORIZED, "Missing Bearer Token").into_response(),
-    };
-
-    let aud = match std::env::var("WARDEN_JWT_AUDIENCE") {
-        Ok(v) => v,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "WARDEN_JWT_AUDIENCE environment variable is strictly required.",
-            )
-                .into_response()
-        }
-    };
-    let iss = match std::env::var("WARDEN_JWT_ISSUER") {
-        Ok(v) => v,
-        Err(_) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "WARDEN_JWT_ISSUER environment variable is strictly required.",
-            )
-                .into_response()
-        }
-    };
-
-    let token_data =
-        match JwtVerifier::verify(token, state.jwt_public_key.expose_secret(), &aud, &iss) {
-            Ok(claims) => claims,
-            Err(SovereignError::UnauthorizedAccess(msg)) => {
-                return (StatusCode::UNAUTHORIZED, msg).into_response()
-            }
-            Err(e) => return map_error(e).into_response(),
+    let (username, roles) =
+        match authenticate_claims(&headers, &state.jwt_public_key, &SEARCH_AUTH_POLICY).await {
+            Ok(v) => v,
+            Err((status, msg)) => return (status, msg).into_response(),
         };
 
-    let username = token_data.sub.clone();
-    let has_required_role = token_data.roles.contains(&"admin".to_string())
-        || token_data.roles.contains(&"privileged_search".to_string());
-    let is_admin = token_data.roles.contains(&"admin".to_string());
-    if !has_required_role {
-        tracing::error!(
-            "RBAC Enforcement Failure: {} lacks required roles",
-            username
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            "Insufficient privileges. Requires 'admin' or 'privileged_search' role.",
-        )
-            .into_response();
-    }
-
+    let is_admin = roles.iter().any(|r| r == "admin");
     match state.queue.get_result(&job_id, &username, is_admin).await {
         Ok(Some(res)) => (StatusCode::OK, res).into_response(),
         Ok(None) => (StatusCode::ACCEPTED, "Processing...").into_response(),

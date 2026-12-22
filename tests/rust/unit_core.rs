@@ -186,6 +186,85 @@ mod crypto_tests {
         let verified = JwtVerifier::verify(&token, PUBLIC_KEY_PEM, "test_audience", "test_issuer");
         assert!(verified.is_err());
     }
+
+    #[test]
+    fn test_generate_ephemeral_demo_keypair_verifies_roundtrip() {
+        let (pub_pem, demo_token) =
+            JwtVerifier::generate_ephemeral_demo_keypair("demo-aud", "demo-iss")
+                .expect("Ephemeral demo keypair generation must succeed");
+        let pem_str = std::str::from_utf8(&pub_pem).expect("Public key must be valid UTF-8 PEM");
+        assert!(
+            pem_str.starts_with("-----BEGIN PUBLIC KEY-----"),
+            "Unexpected PEM header: {}",
+            pem_str
+        );
+
+        let verified = JwtVerifier::verify(&demo_token, &pub_pem, "demo-aud", "demo-iss")
+            .expect("Ephemeral demo token must verify against its own public key");
+        assert_eq!(verified.sub, "demo_admin");
+        assert!(verified.roles.contains(&"admin".to_string()));
+        assert!(verified.roles.contains(&"privileged_search".to_string()));
+
+        assert!(
+            JwtVerifier::verify(&demo_token, &pub_pem, "wrong-aud", "demo-iss").is_err(),
+            "Token must be rejected for mismatched audience"
+        );
+        assert!(
+            JwtVerifier::verify(&demo_token, &pub_pem, "demo-aud", "wrong-iss").is_err(),
+            "Token must be rejected for mismatched issuer"
+        );
+    }
+}
+
+mod fips_tests {
+    use iw_core::fips::FipsValidator;
+    use std::sync::{Mutex, OnceLock};
+
+    fn fips_env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvRestore(Vec<(&'static str, Option<String>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, prev) in self.0.drain(..) {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fips_validator_env_toggle_and_readiness() {
+        let _lock = fips_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore(vec![
+            ("WARDEN_FIPS_MODE", std::env::var("WARDEN_FIPS_MODE").ok()),
+            ("OPENSSL_FIPS", std::env::var("OPENSSL_FIPS").ok()),
+        ]);
+
+        std::env::remove_var("WARDEN_FIPS_MODE");
+        std::env::remove_var("OPENSSL_FIPS");
+        assert!(!FipsValidator::is_fips_enabled());
+        assert!(FipsValidator::verify_readiness().is_ok());
+
+        std::env::set_var("WARDEN_FIPS_MODE", "false");
+        assert!(!FipsValidator::is_fips_enabled());
+
+        std::env::set_var("WARDEN_FIPS_MODE", "0");
+        assert!(!FipsValidator::is_fips_enabled());
+
+        std::env::set_var("WARDEN_FIPS_MODE", "1");
+        assert!(FipsValidator::is_fips_enabled());
+        assert!(FipsValidator::verify_readiness().is_ok());
+
+        std::env::set_var("WARDEN_FIPS_MODE", "true");
+        std::env::set_var("OPENSSL_FIPS", "1");
+        assert!(FipsValidator::is_fips_enabled());
+        assert!(FipsValidator::verify_readiness().is_ok());
+    }
 }
 
 mod traits_tests {

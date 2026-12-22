@@ -10,6 +10,7 @@ pub mod ocr;
 pub mod proxy;
 pub mod router;
 pub mod session;
+pub mod sqlite_pool;
 pub mod sse_proxy;
 pub mod storage;
 

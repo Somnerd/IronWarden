@@ -298,6 +298,16 @@ pub trait InferenceGateway: Send + Sync {
         prompt: &str,
         context: &[String],
     ) -> Result<String, SovereignError>;
+
+    /// Routes a sanitized prompt with an optional per-request model override.
+    async fn route_prompt_with_model(
+        &self,
+        prompt: &str,
+        context: &[String],
+        _model_override: Option<&str>,
+    ) -> Result<String, SovereignError> {
+        self.route_prompt(prompt, context).await
+    }
 }
 
 /// Trait for the 'Encrypted Side-Channel' (Decoupled Tandem Grounding).

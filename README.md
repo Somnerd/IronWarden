@@ -229,15 +229,18 @@ Empirically measured using [Criterion.rs](https://github.com/bheisler/criterion.
 
 | Operation / Micro-Benchmark | Median Latency [95% CI] | Architectural Impact |
 | :--- | :---: | :--- |
-| **Streaming SSE Rehydration (no tokens)** | **503.2 ns** [502.3 – 503.9 ns] | Zero perceptible streaming stutter (<0.001 ms) |
-| **Streaming SSE Rehydration (complete token)** | **579.4 ns** [578.2 – 580.4 ns] | Immediate in-flight substitution |
-| **Streaming SSE Rehydration (split token across chunks)** | **821.8 ns** [820.2 – 823.2 ns] | Sub-microsecond multi-chunk state machine |
-| **AES-256-GCM Hardware Decryption** | **772.8 ns** [770.9 – 774.7 ns] | Hardware AES-NI accelerated |
-| **AES-256-GCM Hardware Encryption** | **807.4 ns** [805.7 – 809.6 ns] | Hardware AES-NI accelerated |
-| **Token Restoration (Aho-Corasick SIMD)** | **126.0 µs** [125.6 – 126.5 µs] | 3.4x faster than regex (422.9 µs) |
-| **ShadowNER Boundary Token Scan** | **1.01 µs** [1.01 – 1.03 µs] | Sub-microsecond heuristic pre-filter |
-| **Lock-Free Atomic Metric Record** | **1.77 ns** [1.76 – 1.77 ns] | Zero lock contention telemetry |
-| **Prometheus Exposition Render** | **292.8 ns** [292.2 – 293.7 ns] | Near-zero overhead monitoring |
+| **Streaming SSE Rehydration (no tokens)** | **170.5 ns** [170.3 – 170.7 ns] | Zero-DFA single-pass fast path |
+| **Streaming SSE Rehydration (complete token)** | **207.1 ns** [206.9 – 207.4 ns] | Immediate in-flight substitution |
+| **Streaming SSE Rehydration (split token across chunks)** | **324.4 ns** [324.1 – 324.7 ns] | Sub-microsecond multi-chunk state machine |
+| **Streaming SSE Rehydration (20-chunk OpenAI stream)** | **22.25 µs** [22.20 – 22.27 µs] | End-to-end 20-chunk SSE byte framing |
+| **AES-256-GCM Hardware Decryption** | **776.1 ns** [775.5 – 776.6 ns] | Inline hardware AES-NI decryption |
+| **AES-256-GCM Hardware Encryption** | **837.3 ns** [824.9 – 841.4 ns] | Inline hardware AES-NI encryption |
+| **Token Restoration (Aho-Corasick SIMD)** | **119.0 µs** [118.7 – 120.1 µs] | 3.7x faster than regex (434.7 µs) |
+| **ShadowNER Multi-Track Scan** | **6.75 µs** [6.74 – 6.76 µs] | Bounded local window + multi-track heuristics |
+| **Librarian SQLite FTS5 + BM25 (500 docs)** | **167.9 µs** [167.5 – 168.3 µs] | Indexed tenant-isolated retrieval |
+| **Librarian SQLite FTS5 + BM25 (5,000 docs)** | **453.6 µs** [452.6 – 455.4 µs] | Sub-millisecond policy retrieval at 5k docs |
+| **Lock-Free Atomic Metric Record** | **1.79 ns** [1.78 – 1.80 ns] | Zero lock contention telemetry |
+| **Prometheus Exposition Render** | **280.1 ns** [279.9 – 282.4 ns] | Near-zero overhead monitoring |
 
 ### 🎯 Detection Accuracy & Recall Scorecard
 
@@ -245,7 +248,7 @@ Empirically measured across standard datasets and a 100,000-prompt multilingual 
 
 | Benchmark Suite | Samples / Support | Detection Mode | Recall (Heur / Hyb) | Precision | F1 Score (Heuristic / Hybrid) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **100,000 Multilingual Matrix (GR/EN/AR/ZH)** | **100,000 prompts** | Heuristic (SIMD) | **98.13% / 98.13%** | **100.0%** | **0.991 / 0.991** |
+| **100,000 Multilingual Matrix (GR/EN/AR/ZH)** | **100,000 prompts** | Heuristic (SIMD) | **97.82% / 97.82%** | **100.0%** | **0.989 / 0.989** |
 | **National IDs (US SSN, Greek AFM, AMKA)** | **100 cases** | Heuristic / Hybrid | **100.0% / 100.0%** | **100.0%** | **1.000 / 1.000** |
 | **Financial (Luhn Cards, EU IBANs)** | **100 cases** | Heuristic / Hybrid | **100.0% / 100.0%** | **100.0%** | **1.000 / 1.000** |
 | **Structural Secrets (API Keys, JWTs, AWS)** | **100 cases** | Heuristic / Hybrid | **100.0% / 100.0%** | **100.0%** | **1.000 / 1.000** |
@@ -254,7 +257,7 @@ Empirically measured across standard datasets and a 100,000-prompt multilingual 
 | **WikiGold Test Split (Gold Person NER)** | **934 gold entities** | Dual-Track Hybrid | **56.21% / 92.18%** | **100.0%** | **0.720 / 0.959** |
 | **Adversarial Torture Suite (Eval 5)** | **1,000 cases** | Dual-Track Hybrid | **100.0% / 100.0%** | **99.80%** | **0.999 / 0.999** |
 
-*100,000 combinatorial prompts evaluated across 4 languages with 98.13% overall recall (100% in English/Greek, 99.24% in Arabic, 93.26% in Chinese) and 0 false positives. Dual-track ShadowNER gates ambiguous tokens to window-batched INT8 DistilBERT, preventing N+1 latency spikes while achieving zero false positives on SQL queries, code, and system identifiers. All empirical measurements are backed by [`benchmarks/raw/accuracy_eval_results.json`](benchmarks/raw/accuracy_eval_results.json).*
+*100,000 combinatorial prompts evaluated across 4 languages with 97.82% overall recall (100.0% in English/Greek, 99.34% in Arabic, 91.93% in Chinese) and 0 false positives. Dual-track ShadowNER gates ambiguous tokens to window-batched INT8 DistilBERT, preventing N+1 latency spikes while achieving zero false positives on SQL queries, code, and system identifiers. All empirical measurements are backed by [`benchmarks/raw/accuracy_eval_results.json`](benchmarks/raw/accuracy_eval_results.json).*
 
 ---
 

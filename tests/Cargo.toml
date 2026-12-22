@@ -41,6 +41,7 @@ http-body-util.workspace = true
 tower.workspace = true
 futures.workspace = true
 rand.workspace = true
+zip.workspace = true
 
 [[test]]
 name = "integration_tests"

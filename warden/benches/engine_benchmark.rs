@@ -145,4 +145,75 @@ fn bench_restoration3(c: &mut Criterion) {
 }
 
 criterion_group!(benches3, bench_restoration3);
-criterion_main!(benches, benches2, benches3);
+
+fn bench_sanitize_prompt(c: &mut Criterion) {
+    use iw_core::traits::PiiShield;
+    use iw_warden::{EnforcementAction, PiiCategory, WardenEngine};
+    use secrecy::SecretVec;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let dict_rules = vec![
+        (
+            "DICT_SECRET".to_string(),
+            "Project Helios".to_string(),
+            EnforcementAction::Redact,
+            PiiCategory::InternalAsset,
+        ),
+        (
+            "DICT_CLIENT".to_string(),
+            "Aegean Maritime Holdings".to_string(),
+            EnforcementAction::Redact,
+            PiiCategory::Other,
+        ),
+    ];
+    let pattern_rules = vec![
+        (
+            "EMAIL".to_string(),
+            r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}".to_string(),
+            EnforcementAction::Redact,
+            PiiCategory::ContactInfo,
+        ),
+        (
+            "IBAN".to_string(),
+            r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b".to_string(),
+            EnforcementAction::Redact,
+            PiiCategory::FinancialData,
+        ),
+        (
+            "SSN".to_string(),
+            r"\b\d{3}-\d{2}-\d{4}\b".to_string(),
+            EnforcementAction::Redact,
+            PiiCategory::IdentificationNumber,
+        ),
+    ];
+    let pepper = SecretVec::new(vec![0x42u8; 32]);
+    let engine = WardenEngine::new(dict_rules, pattern_rules, vec![], None, 0.85, &pepper)
+        .expect("Benchmark WardenEngine initialization must succeed");
+
+    let clean_prompt =
+        "Summarize quarterly server latency metrics and explain HTTP/2 multiplexing improvements across EU edge regions.";
+    let pii_prompt =
+        "Please send the contract for Georgios Papadopoulos on Project Helios to georgios.p@example.com or call +30 6912345678 regarding AMKA 01019012345.";
+
+    let mut group = c.benchmark_group("sanitize_prompt");
+    group.bench_function("clean_fast_path", |b| {
+        b.iter(|| {
+            rt.block_on(engine.sanitize_prompt(black_box(clean_prompt), None))
+                .unwrap()
+        })
+    });
+    group.bench_function("pii_regex_and_ner", |b| {
+        b.iter(|| {
+            rt.block_on(engine.sanitize_prompt(black_box(pii_prompt), None))
+                .unwrap()
+        })
+    });
+    group.finish();
+}
+
+criterion_group!(benches_sanitize, bench_sanitize_prompt);
+criterion_main!(benches, benches2, benches3, benches_sanitize);
