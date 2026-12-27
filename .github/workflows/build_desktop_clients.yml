@@ -9,10 +9,18 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-macos-x64:
     name: macOS Intel (x86_64) .app Bundle
     runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,18 +29,33 @@ jobs:
         run: uname -m
 
       - name: Setup Rust toolchain (x86_64-apple-darwin)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
+          rustup target add x86_64-apple-darwin
+          rustc --version
 
       - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Setup Flutter (stable)
-        uses: subosito/flutter-action@v2
+        uses: actions/cache@v4
         with:
-          channel: stable
-          cache: true
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: macos-x64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            macos-x64-cargo-
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
 
       - name: Build IronWarden Intel Mac .app & Zip
         run: |
@@ -49,6 +72,7 @@ jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (arm64) .app Bundle
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,18 +81,33 @@ jobs:
         run: uname -m
 
       - name: Setup Rust toolchain (aarch64-apple-darwin)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          rustc --version
 
       - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Setup Flutter (stable)
-        uses: subosito/flutter-action@v2
+        uses: actions/cache@v4
         with:
-          channel: stable
-          cache: true
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: macos-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            macos-arm64-cargo-
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
 
       - name: Build IronWarden Apple Silicon Mac .app & Zip
         run: |
@@ -85,6 +124,7 @@ jobs:
   build-linux-x64:
     name: Linux x64 Desktop Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -98,16 +138,32 @@ jobs:
             libayatana-appindicator3-dev libsecret-1-dev libjsoncpp-dev
 
       - name: Setup Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
+          rustc --version
 
       - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Setup Flutter (stable)
-        uses: subosito/flutter-action@v2
+        uses: actions/cache@v4
         with:
-          channel: stable
-          cache: true
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: linux-x64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            linux-x64-cargo-
+
+      - name: Install Flutter SDK (stable)
+        run: |
+          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" --version
 
       - name: Build IronWarden Linux x64 Bundle & Tarball
         run: |
