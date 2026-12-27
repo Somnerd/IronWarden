@@ -1,4 +1,4 @@
-name: Build Desktop Clients (macOS Intel, macOS Apple Silicon, Linux x64)
+name: Build Desktop Clients (macOS Universal Intel+ARM64, Linux x64)
 
 on:
   workflow_dispatch:
@@ -17,18 +17,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-macos-x64:
-    name: macOS Intel (x86_64) .app Bundle
+  build-macos-universal:
+    name: macOS Universal (Intel x86_64 + Apple Silicon arm64) .app Bundle
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Intel x86_64 host
+      - name: Verify macOS build host
         run: uname -m
 
-      - name: Setup Rust toolchain (x86_64-apple-darwin)
+      - name: Setup Rust toolchain (x86_64 + aarch64 Apple Darwin)
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
@@ -36,7 +36,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup default stable
-          rustup target add x86_64-apple-darwin
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
           rustc --version
 
       - name: Cache Cargo registry & target
@@ -47,8 +47,9 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: macos-x64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: macos-universal-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
+            macos-universal-cargo-
             macos-x64-cargo-
 
       - name: Install Flutter SDK (stable)
@@ -57,68 +58,16 @@ jobs:
           echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
           "$HOME/flutter/bin/flutter" --version
 
-      - name: Build IronWarden Intel Mac .app & Zip
+      - name: Build IronWarden Universal macOS .app & Zip
         run: |
-          chmod +x clients/flutter/scripts/build_macos_intel.sh
-          ./clients/flutter/scripts/build_macos_intel.sh "${GITHUB_WORKSPACE}/ironwarden-v1.4.0-macos-x64.zip"
+          chmod +x clients/flutter/scripts/build_macos_universal.sh
+          ./clients/flutter/scripts/build_macos_universal.sh "${GITHUB_WORKSPACE}/ironwarden-v1.4.0-macos-universal.zip"
 
-      - name: Upload Intel Mac Artifact
+      - name: Upload Universal macOS Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ironwarden-macos-x64
-          path: ironwarden-v1.4.0-macos-x64.zip
-          retention-days: 30
-
-  build-macos-arm64:
-    name: macOS Apple Silicon (arm64) .app Bundle
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Verify Apple Silicon arm64 host
-        run: uname -m
-
-      - name: Setup Rust toolchain (aarch64-apple-darwin)
-        run: |
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup default stable
-          rustup target add aarch64-apple-darwin
-          rustc --version
-
-      - name: Cache Cargo registry & target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: macos-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            macos-arm64-cargo-
-
-      - name: Install Flutter SDK (stable)
-        run: |
-          git clone --depth 1 --branch stable https://github.com/flutter/flutter.git "$HOME/flutter"
-          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
-          "$HOME/flutter/bin/flutter" --version
-
-      - name: Build IronWarden Apple Silicon Mac .app & Zip
-        run: |
-          chmod +x clients/flutter/scripts/build_macos_arm64.sh
-          ./clients/flutter/scripts/build_macos_arm64.sh "${GITHUB_WORKSPACE}/ironwarden-v1.4.0-macos-arm64.zip"
-
-      - name: Upload Apple Silicon Mac Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ironwarden-macos-arm64
-          path: ironwarden-v1.4.0-macos-arm64.zip
+          name: ironwarden-macos-universal
+          path: ironwarden-v1.4.0-macos-universal.zip
           retention-days: 30
 
   build-linux-x64:
