@@ -31,7 +31,7 @@ class ShieldViewModel extends ChangeNotifier {
   String _selectedPreset = 'full_sovereign';
   String get selectedPreset => _selectedPreset;
 
-  bool _liveGuardEnabled = false;
+  bool _liveGuardEnabled = true;
   bool get liveGuardEnabled => _liveGuardEnabled;
 
   bool _hasLiveGuardService = false;

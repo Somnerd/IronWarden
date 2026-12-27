@@ -1,4 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="accessibility_service_description">Checks editable text fields locally on-device for sensitive PII (SSN, IBAN, AFM, email, card numbers) and displays a 1-tap Scrub pill before you press Send. All checks stay strictly on this device.</string>
-</resources>

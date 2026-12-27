@@ -1,8 +1,10 @@
 package dev.ironwarden.ironwarden_app
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.text.TextUtils
 import android.view.inputmethod.InputMethodManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -28,7 +30,7 @@ class MainActivity : FlutterActivity() {
                         val running = call.argument<Boolean>("running") ?: false
                         val port = call.argument<Int>("port") ?: 8080
                         val token = call.argument<String>("localToken") ?: ""
-                        val liveGuard = call.argument<Boolean>("liveGuardEnabled") ?: false
+                        val liveGuard = call.argument<Boolean>("liveGuardEnabled") ?: true
                         getSharedPreferences(LoopbackScrubClient.PREFS_NAME, Context.MODE_PRIVATE)
                             .edit()
                             .putBoolean(LoopbackScrubClient.KEY_RUNNING, running)
@@ -36,17 +38,25 @@ class MainActivity : FlutterActivity() {
                             .putString(LoopbackScrubClient.KEY_TOKEN, token)
                             .putBoolean(LoopbackScrubClient.KEY_LIVE_GUARD, liveGuard)
                             .apply()
+                        if (running) {
+                            IronWardenKeepAliveService.start(this)
+                        } else {
+                            IronWardenKeepAliveService.stop(this)
+                        }
                         result.success(null)
                     }
-                    // Option A build excludes AccessibilityService bytecode/resources.
-                    // Optional Live Input Guard (Option B) is archived in android/liveguard_experimental/.
                     "hasLiveGuardService" -> {
-                        result.success(false)
+                        result.success(true)
                     }
                     "isAccessibilityEnabled" -> {
-                        result.success(false)
+                        result.success(isIronWardenAccessibilityEnabled())
                     }
                     "openAccessibilitySettings" -> {
+                        startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            },
+                        )
                         result.success(null)
                     }
                     "isShieldKeyboardEnabled" -> {
@@ -77,6 +87,23 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun isIronWardenAccessibilityEnabled(): Boolean {
+        val expected = ComponentName(this, IronWardenAccessibilityService::class.java)
+            .flattenToString()
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ) ?: return false
+        val splitter = TextUtils.SimpleStringSplitter(':')
+        splitter.setString(enabled)
+        while (splitter.hasNext()) {
+            if (splitter.next().equals(expected, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun captureScrubExtra(source: Intent?) {

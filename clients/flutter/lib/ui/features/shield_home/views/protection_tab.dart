@@ -281,6 +281,8 @@ class _AndroidHooksCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final activeLive =
+        viewModel.accessibilityServiceActive && viewModel.liveGuardEnabled;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -288,18 +290,78 @@ class _AndroidHooksCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Android On-Device Hooks',
+              '1-Tap Native AI Protection (Android)',
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
             ),
             const SizedBox(height: 8),
+            if (viewModel.hasLiveGuardService) ...[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: viewModel.liveGuardEnabled,
+                onChanged: (v) => viewModel.toggleAndroidLiveGuard(v),
+                title: Row(
+                  children: [
+                    Icon(
+                      activeLive
+                          ? Icons.verified_user_rounded
+                          : Icons.shield_outlined,
+                      size: 20,
+                      color: activeLive
+                          ? IronWardenTheme.emerald
+                          : IronWardenTheme.amber,
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text('Auto-Scrub on Pause & Send'),
+                    ),
+                  ],
+                ),
+                subtitle: Text(
+                  activeLive
+                      ? 'ACTIVE — Automatically scrubs PII on pause & intercepts Send in native ChatGPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Mistral, Copilot & AI browser tabs.'
+                      : 'Protects native AI apps with zero keyboard switching. Tap below once to enable IronWarden Live AI Shield in Android Accessibility.',
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              ),
+              if (!viewModel.accessibilityServiceActive) ...[
+                const SizedBox(height: 4),
+                FilledButton.icon(
+                  onPressed: viewModel.openAndroidAccessibility,
+                  icon: const Icon(Icons.settings_accessibility, size: 18),
+                  label: const Text('Enable 1-Tap Native AI Protection (1-Time)'),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Tip for sideloaded Android 13+ installs: if the toggle is grayed out, open App Info → ⋮ (top-right) → Allow restricted settings once.',
+                  style: TextStyle(fontSize: 11, color: Colors.white54),
+                ),
+              ] else
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Chip(
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor:
+                        IronWardenTheme.emerald.withValues(alpha: 0.2),
+                    label: const Text(
+                      'LIVE AUTO-SCRUB ACTIVE (PAUSE + SEND GUARD)',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: IronWardenTheme.emerald,
+                      ),
+                    ),
+                  ),
+                ),
+              const Divider(height: 24),
+            ],
             const ListTile(
               contentPadding: EdgeInsets.zero,
               leading: Icon(Icons.text_fields, color: IronWardenTheme.emerald),
               title: Text('In-Place "Scrub PII" Text Menu'),
               subtitle: Text(
-                'Active — highlight text in ChatGPT, Claude, Gemini or WhatsApp and tap "Scrub PII", or share text to IronWarden.',
+                'Also active — highlight text in any app and tap "Scrub PII", or share text to IronWarden.',
               ),
             ),
             const Divider(height: 20),
@@ -309,13 +371,13 @@ class _AndroidHooksCard extends StatelessWidget {
                 Icons.keyboard_alt_outlined,
                 color: viewModel.shieldKeyboardEnabled
                     ? IronWardenTheme.emerald
-                    : IronWardenTheme.amber,
+                    : Colors.white54,
               ),
-              title: const Text('IronWarden Shield Keyboard (Play-Store-Safe)'),
+              title: const Text('Optional: IronWarden Shield Keyboard'),
               subtitle: Text(
                 viewModel.shieldKeyboardEnabled
-                    ? 'Enabled — switch to IronWarden Keyboard in any native app for 1-tap & auto-scrub before Send.'
-                    : 'Enable once in Android Settings to scrub text directly inside native ChatGPT, Claude & Gemini apps.',
+                    ? 'Enabled — extra fallback keyboard with 1-tap Scrub & Restore.'
+                    : 'Optional fallback keyboard if you prefer manual scrubbing.',
               ),
             ),
             Wrap(
@@ -332,44 +394,13 @@ class _AndroidHooksCard extends StatelessWidget {
                   ),
                 ),
                 if (viewModel.shieldKeyboardEnabled)
-                  FilledButton.icon(
+                  OutlinedButton.icon(
                     onPressed: viewModel.showAndroidKeyboardPicker,
                     icon: const Icon(Icons.keyboard_rounded, size: 18),
                     label: const Text('Switch Keyboard'),
                   ),
               ],
             ),
-            const Divider(height: 20),
-            const ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.public_rounded, color: Colors.lightBlueAccent),
-              title: Text('Protected Web AI Tab'),
-              subtitle: Text(
-                'Open the Web AI tab to use ChatGPT, Claude & Gemini with automatic pre-TLS scrubbing and live placeholder restoration.',
-              ),
-            ),
-            if (viewModel.hasLiveGuardService) ...[
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                value: viewModel.liveGuardEnabled,
-                onChanged: (v) => viewModel.toggleAndroidLiveGuard(v),
-                title: const Text('Live Input Guard (Accessibility)'),
-                subtitle: Text(
-                  viewModel.accessibilityServiceActive
-                      ? 'Service enabled — shows a 1-tap scrub pill when PII is typed.'
-                      : 'Optional Grammarly-style pill before TLS encryption. Tap below to enable.',
-                ),
-              ),
-              if (!viewModel.accessibilityServiceActive)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton.icon(
-                    onPressed: viewModel.openAndroidAccessibility,
-                    icon: const Icon(Icons.settings_accessibility),
-                    label: const Text('Enable in Android Settings'),
-                  ),
-                ),
-            ],
           ],
         ),
       ),

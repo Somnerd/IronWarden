@@ -67,7 +67,7 @@ class ShieldRepository {
     return (
       enabled: prefs.getBool(_prefEnabled) ?? false,
       preset: prefs.getString(_prefPreset) ?? 'full_sovereign',
-      liveGuard: prefs.getBool(_prefLiveGuard) ?? false,
+      liveGuard: prefs.getBool(_prefLiveGuard) ?? true,
       windowsVpnProxy: prefs.getBool(_prefWindowsVpnProxy) ?? false,
       customAiHosts: prefs.getStringList(_prefCustomAiHosts) ?? const [],
     );

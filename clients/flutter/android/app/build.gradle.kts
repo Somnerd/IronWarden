@@ -32,9 +32,9 @@ android {
         versionName = flutter.versionName
     }
 
-    // Single Play-Store-safe APK (Option A): zero AccessibilityService bytecode/resources.
-    // Optional Live Input Guard (Option B) sources are preserved under
-    // android/liveguard_experimental/ for future re-enablement once verified in Play/Developer Console.
+    // Unified Android APK with 1-Tap AI-Scoped Auto-Scrub Accessibility Service
+    // (Filter on Pause + Send-Button Guard), Foreground Keep-Alive, Shield Keyboard,
+    // Protected Web AI tab, and in-place PROCESS_TEXT scrubbing.
 
     signingConfigs {
         if (hasReleaseKeystore) {

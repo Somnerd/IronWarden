@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">Automatically scrubs personal information (names, tax IDs, emails, phone numbers, IBANs, secrets) on-device before prompts are sent in ChatGPT, Claude, Gemini, Grok, Perplexity, DeepSeek, Mistral, Copilot, and AI browser tabs. Zero data ever leaves your device.</string>
+</resources>
