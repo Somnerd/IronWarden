@@ -9,6 +9,7 @@ iw_core = { workspace = true }
 warden = { workspace = true }
 worker = { workspace = true }
 mcp = { workspace = true }
+iw_ffi = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tempfile.workspace = true
 rusqlite.workspace = true
@@ -86,3 +87,7 @@ path = "rust/unit_worker_proxy.rs"
 [[test]]
 name = "unit_worker_storage"
 path = "rust/unit_worker_storage.rs"
+
+[[test]]
+name = "unit_on_device_ffi"
+path = "rust/unit_on_device_ffi.rs"

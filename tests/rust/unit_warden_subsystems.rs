@@ -1025,3 +1025,74 @@ mod vision_tests {
         assert_eq!(report.redactions[0].length, sample_png.len());
     }
 }
+
+mod portability_tests {
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn test_ort_candidate_paths_priority_and_exe_dir() {
+        let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard {
+            key: "ORT_DYLIB_PATH",
+            prev: std::env::var("ORT_DYLIB_PATH").ok(),
+        };
+
+        let explicit = "/custom/path/to/ort_override.so";
+        std::env::set_var("ORT_DYLIB_PATH", explicit);
+
+        let candidates = warden::ai::ort_candidate_paths();
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some(explicit),
+            "ORT_DYLIB_PATH must be searched first"
+        );
+
+        let exe_dir = std::env::current_exe()
+            .expect("current_exe should resolve")
+            .parent()
+            .expect("current_exe should have parent")
+            .to_path_buf();
+        let expected_exe_lib = exe_dir
+            .join(warden::ai::ort_library_filename())
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            candidates.contains(&expected_exe_lib),
+            "candidates must include sibling path {expected_exe_lib}"
+        );
+    }
+
+    #[test]
+    fn test_ocr_capabilities_probe_runs_cleanly() {
+        let caps = worker::ocr_capabilities();
+        // Ensure serialization works and types are well-formed regardless of host tools.
+        let json = serde_json::to_value(caps).expect("OcrCapabilities must serialize");
+        assert!(json
+            .get("tesseract_available")
+            .and_then(|v| v.as_bool())
+            .is_some());
+        assert!(json
+            .get("pdftoppm_available")
+            .and_then(|v| v.as_bool())
+            .is_some());
+    }
+}

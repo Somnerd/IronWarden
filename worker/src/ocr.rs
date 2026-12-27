@@ -13,6 +13,33 @@ const OCR_COMMAND_TIMEOUT_SECS: u64 = 60;
 const OCR_PDF_TOTAL_TIMEOUT_SECS: u64 = 180;
 const OCR_MAX_PDF_PAGES: usize = 50;
 
+/// Reports which optional local OCR CLI tools are discoverable on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct OcrCapabilities {
+    pub tesseract_available: bool,
+    pub pdftoppm_available: bool,
+}
+
+fn binary_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let candidates = [format!("{name}.exe"), name.to_string()];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    std::env::split_paths(&path_var).any(|dir| candidates.iter().any(|bin| dir.join(bin).is_file()))
+}
+
+/// Non-blocking `PATH` probe for optional local OCR dependencies (`tesseract`, `pdftoppm`).
+pub fn ocr_capabilities() -> OcrCapabilities {
+    OcrCapabilities {
+        tesseract_available: binary_in_path("tesseract"),
+        pdftoppm_available: binary_in_path("pdftoppm"),
+    }
+}
+
 #[async_trait]
 pub trait OcrProvider: Send + Sync {
     /// Extracts text from binary data (PDF, PNG, JPG).
@@ -40,6 +67,7 @@ fn create_and_write_input(
     filename: &str,
 ) -> Result<(TempDirGuard, PathBuf), SovereignError> {
     let work_dir = std::env::temp_dir().join(format!("iw_ocr_{}", uuid::Uuid::new_v4()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut dir_builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

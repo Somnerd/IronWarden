@@ -7,6 +7,7 @@ members = [
     "worker",
     "app",
     "cli",
+    "ffi",
     "tests",
     "benchmarks/accuracy_suite",
 ]
@@ -23,6 +24,7 @@ iw_core = { path = "core", version = "1.3.0" }
 iw-warden = { path = "warden", version = "1.3.0" }
 iw_worker = { path = "worker", version = "1.3.0" }
 iw_mcp = { path = "mcp", version = "1.3.0" }
+iw_ffi = { path = "ffi", version = "1.3.0" }
 warden = { package = "iw-warden", path = "warden", version = "1.3.0" }
 worker = { package = "iw_worker", path = "worker", version = "1.3.0" }
 mcp = { package = "iw_mcp", path = "mcp", version = "1.3.0" }
@@ -60,7 +62,16 @@ hkdf = "0.12"
 hex = "0.4"
 rand = "0.8"
 jsonwebtoken = { version = "10.4.0", features = ["rust_crypto"] }
+rsa = { version = "0.9.10", features = ["pem", "sha2"] }
 openssl = "0.10.81"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+flate2 = "1"
+httparse = "1"
+url = "2.5"
 
 # Database & Storage
 rusqlite = { version = "0.37", features = ["bundled"] }

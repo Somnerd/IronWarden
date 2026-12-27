@@ -1,8 +1,10 @@
 pub mod llm_gateway;
+pub mod management;
 pub mod search_handlers;
 pub mod telemetry;
 
 pub use llm_gateway::*;
+pub use management::{verify_audit_database, ManagementContext, PresetSwitchFn};
 pub use search_handlers::*;
 pub use telemetry::*;
 
@@ -123,7 +125,34 @@ async fn concurrency_limiter(
     Ok(axum::response::Response::from_parts(parts, tracked_body))
 }
 
+async fn enforce_loopback_for_local_auth(
+    State(state): State<Arc<BridgeState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    use secrecy::ExposeSecret;
+    if iw_core::crypto::is_local_bearer_verifier(state.jwt_public_key.expose_secret()) {
+        if let Some(axum::extract::ConnectInfo(peer)) =
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            if !peer.ip().is_loopback() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    Ok(next.run(request).await)
+}
+
 pub fn create_bridge_router(state: Arc<BridgeState>) -> Router {
+    create_bridge_router_with_management(state, Arc::new(ManagementContext::default()))
+}
+
+pub fn create_bridge_router_with_management(
+    state: Arc<BridgeState>,
+    mgmt: Arc<ManagementContext>,
+) -> Router {
     // 40 ms replenish interval = 25 requests/sec sustained, with a 100-request burst.
     let governor_conf = Arc::new(
         GovernorConfigBuilder::default()
@@ -148,13 +177,20 @@ pub fn create_bridge_router(state: Arc<BridgeState>) -> Router {
             config: governor_conf,
         });
 
+    let mgmt_routes = management::management_router(state.clone(), mgmt);
+
     Router::new()
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
         .route("/grafana/dashboard", get(handle_grafana_dashboard))
         .route("/monitoring/dashboard.json", get(handle_grafana_dashboard))
         .merge(protected_routes)
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(mgmt_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            enforce_loopback_for_local_auth,
+        ))
 }
 
 pub(crate) fn map_error(e: SovereignError) -> impl IntoResponse {

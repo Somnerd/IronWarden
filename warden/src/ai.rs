@@ -69,48 +69,169 @@ struct OrtApiBase {
     get_version_string: unsafe extern "C" fn() -> *const std::ffi::c_char,
 }
 
+/// Returns the platform-conventional shared library filename for ONNX Runtime.
+pub fn ort_library_filename() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libonnxruntime.dylib"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+/// Returns candidate paths for locating the ONNX Runtime shared library in priority order.
+pub fn ort_candidate_paths() -> Vec<String> {
+    let lib_name = ort_library_filename();
+    let mut candidates = Vec::new();
+
+    if let Ok(explicit) = std::env::var("ORT_DYLIB_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed.to_string());
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join(lib_name).to_string_lossy().into_owned());
+            candidates.push(
+                exe_dir
+                    .join("lib")
+                    .join(lib_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let home_trimmed = home.trim();
+            if !home_trimmed.is_empty() {
+                candidates.push(format!("{}/lib/{}", home_trimmed, lib_name));
+                candidates.push(format!("{}/.ort/lib/{}", home_trimmed, lib_name));
+            }
+        }
+        candidates.push(format!("/usr/lib/{}", lib_name));
+        candidates.push(format!("/usr/local/lib/{}", lib_name));
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(format!("/opt/homebrew/lib/{}", lib_name));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                candidates.push(format!(r"{}\.ort\lib\{}", trimmed, lib_name));
+            }
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app.trim();
+            if !trimmed.is_empty() {
+                candidates.push(format!(r"{}\IronWarden\lib\{}", trimmed, lib_name));
+            }
+        }
+    }
+
+    candidates.push(lib_name.to_string());
+    candidates
+}
+
+#[cfg(unix)]
+fn try_load_ort_dylib(cand: &str) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(cand) else {
+        return false;
+    };
+    let handle = unsafe {
+        libc::dlopen(
+            c_path.as_ptr(),
+            libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NODELETE,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+    let sym = unsafe { libc::dlsym(handle, c"OrtGetApiBase".as_ptr()) };
+    if sym.is_null() {
+        return false;
+    }
+    let get_api_base: unsafe extern "C" fn() -> *const OrtApiBase =
+        unsafe { std::mem::transmute(sym) };
+    let base = unsafe { &*get_api_base() };
+    let api = unsafe { &*(base.get_api)(20) };
+    let _ = ort::set_api(api.clone());
+    true
+}
+
+#[cfg(windows)]
+fn try_load_ort_dylib(cand: &str) -> bool {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut std::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    let wide: Vec<u16> = OsStr::new(cand)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Intentionally keep the DLL handle loaded for the lifetime of the process.
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let sym = unsafe { GetProcAddress(handle, b"OrtGetApiBase\0".as_ptr()) };
+    if sym.is_null() {
+        return false;
+    }
+    let get_api_base: unsafe extern "C" fn() -> *const OrtApiBase =
+        unsafe { std::mem::transmute(sym) };
+    let base = unsafe { &*get_api_base() };
+    let api = unsafe { &*(base.get_api)(20) };
+    let _ = ort::set_api(api.clone());
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_load_ort_dylib(_cand: &str) -> bool {
+    false
+}
+
 fn ensure_ort_initialized() -> Result<(), String> {
     static INIT_RESULT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     INIT_RESULT
         .get_or_init(|| {
-            let home_lib = std::env::var("HOME")
-                .map(|h| format!("{}/lib/libonnxruntime.so", h))
-                .unwrap_or_default();
-            let candidates = [
-                std::env::var("ORT_DYLIB_PATH").unwrap_or_default(),
-                home_lib,
-                format!(
-                    "{}/.ort/lib/libonnxruntime.so",
-                    std::env::var("HOME").unwrap_or_default()
-                ),
-                "/usr/lib/libonnxruntime.so".to_string(),
-                "/usr/local/lib/libonnxruntime.so".to_string(),
-                "libonnxruntime.so".to_string(),
-            ];
+            let lib_name = ort_library_filename();
+            let candidates = ort_candidate_paths();
             for cand in &candidates {
-                if !cand.is_empty() && (Path::new(cand).exists() || cand == "libonnxruntime.so") {
-                    if let Ok(c_path) = std::ffi::CString::new(cand.as_str()) {
-                        let handle = unsafe {
-                            libc::dlopen(
-                                c_path.as_ptr(),
-                                libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NODELETE,
-                            )
-                        };
-                        if !handle.is_null() {
-                            let sym = unsafe { libc::dlsym(handle, c"OrtGetApiBase".as_ptr()) };
-                            if !sym.is_null() {
-                                let get_api_base: unsafe extern "C" fn() -> *const OrtApiBase =
-                                    unsafe { std::mem::transmute(sym) };
-                                let base = unsafe { &*get_api_base() };
-                                let api = unsafe { &*(base.get_api)(20) };
-                                let _ = ort::set_api(api.clone());
-                                return Ok(());
-                            }
-                        }
-                    }
+                if !cand.is_empty()
+                    && (Path::new(cand).exists() || cand == lib_name)
+                    && try_load_ort_dylib(cand)
+                {
+                    return Ok(());
                 }
             }
-            Err("Failed to locate libonnxruntime.so in candidate paths ($HOME/lib, ~/.ort/lib, /usr/lib, /usr/local/lib)".to_string())
+            Err(format!(
+                "Failed to locate {} in candidate paths (checked {} locations)",
+                lib_name,
+                candidates.len()
+            ))
         })
         .clone()
 }

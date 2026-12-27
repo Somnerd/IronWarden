@@ -4,6 +4,200 @@ use iw_core::traits::EnforcementAction;
 use iw_core::PiiCategory;
 use regex::Regex;
 
+fn is_identity_stopword(w: &str, w_lower: &str) -> bool {
+    LOWERCASE_STOPWORDS.contains(w_lower)
+        || ROLE_NOUN_BLOCKLIST.contains(w)
+        || TECH_AND_COMMON_STOPWORDS.contains(w)
+        || matches!(
+            w_lower,
+            "not"
+                | "no"
+                | "none"
+                | "nothing"
+                | "nobody"
+                | "someone"
+                | "anyone"
+                | "unknown"
+                | "anonymous"
+                | "is"
+                | "was"
+                | "were"
+                | "am"
+                | "be"
+                | "been"
+                | "being"
+                | "you"
+                | "she"
+                | "they"
+                | "them"
+                | "my"
+                | "your"
+                | "their"
+                | "this"
+                | "these"
+                | "those"
+                | "who"
+                | "which"
+                | "what"
+                | "where"
+                | "when"
+                | "why"
+                | "how"
+                | "so"
+                | "if"
+                | "then"
+                | "than"
+                | "because"
+                | "while"
+                | "live"
+                | "living"
+                | "work"
+                | "working"
+                | "need"
+                | "want"
+                | "calling"
+                | "writing"
+                | "asking"
+                | "email"
+                | "phone"
+                | "number"
+                | "και"
+                | "από"
+                | "απο"
+                | "στο"
+                | "στη"
+                | "στην"
+                | "στον"
+                | "στα"
+                | "στις"
+                | "στους"
+                | "με"
+                | "για"
+                | "που"
+                | "ότι"
+                | "οτι"
+                | "δεν"
+                | "μην"
+                | "είμαι"
+                | "ειμαι"
+                | "έχω"
+                | "εχω"
+                | "μένω"
+                | "μενω"
+                | "θέλω"
+                | "θελω"
+        )
+}
+
+fn is_single_initial(token: &str) -> bool {
+    let trimmed = token.trim_end_matches('.');
+    trimmed.chars().count() == 1 && trimmed.chars().all(|c| c.is_alphabetic())
+}
+
+fn is_identity_particle(w_lower: &str) -> bool {
+    matches!(
+        w_lower,
+        "da" | "de"
+            | "del"
+            | "della"
+            | "der"
+            | "den"
+            | "di"
+            | "du"
+            | "van"
+            | "von"
+            | "ibn"
+            | "bin"
+            | "al"
+            | "el"
+            | "la"
+    )
+}
+
+fn prune_explicit_identity_span(
+    text: &str,
+    mut start: usize,
+    mut end: usize,
+) -> Option<(usize, usize)> {
+    let mut raw = &text[start..end];
+    if raw.starts_with('\'') || raw.starts_with('"') {
+        start += 1;
+        raw = &text[start..end];
+    }
+    if raw.ends_with('\'') || raw.ends_with('"') {
+        end -= 1;
+        raw = &text[start..end];
+    }
+    if raw.is_empty() {
+        return None;
+    }
+
+    // Collect whitespace-separated token byte ranges relative to `start`.
+    let mut tokens: Vec<(usize, usize, &str)> = Vec::new();
+    let mut i = 0;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && raw[i..].starts_with(char::is_whitespace) {
+            i += raw[i..].chars().next().unwrap().len_utf8();
+        }
+        let tok_start = i;
+        while i < bytes.len() && !raw[i..].starts_with(char::is_whitespace) {
+            i += raw[i..].chars().next().unwrap().len_utf8();
+        }
+        if tok_start < i {
+            tokens.push((tok_start, i, &raw[tok_start..i]));
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut kept: Vec<(usize, usize, &str)> = Vec::new();
+    for (idx, &(ts, te, tok)) in tokens.iter().enumerate() {
+        let lower = tok.to_lowercase();
+        if idx == 0 {
+            if is_single_initial(tok) || is_identity_stopword(tok, &lower) {
+                return None;
+            }
+            kept.push((ts, te, tok));
+            continue;
+        }
+        if is_single_initial(tok) {
+            // Allow middle initials like "j" / "j." only if another non-stopword token follows.
+            if idx + 1 < tokens.len() {
+                let next_tok = tokens[idx + 1].2;
+                let next_lower = next_tok.to_lowercase();
+                if !is_single_initial(next_tok) && !is_identity_stopword(next_tok, &next_lower) {
+                    kept.push((ts, te, tok));
+                    continue;
+                }
+            }
+            break;
+        }
+        if is_identity_particle(&lower) && idx + 1 < tokens.len() {
+            kept.push((ts, te, tok));
+            continue;
+        }
+        if is_identity_stopword(tok, &lower) {
+            break;
+        }
+        kept.push((ts, te, tok));
+    }
+
+    while let Some(&(_, _, last_tok)) = kept.last() {
+        let last_lower = last_tok.to_lowercase();
+        if is_single_initial(last_tok) || is_identity_particle(&last_lower) {
+            kept.pop();
+        } else {
+            break;
+        }
+    }
+
+    let (_, last_end, _) = *kept.last()?;
+    let final_end = start + last_end;
+    (final_end > start).then_some((start, final_end))
+}
+
 fn trim_leading_greetings(text: &str, mut start: usize, end: usize) -> Option<(usize, &str)> {
     let mut span_text = &text[start..end];
     while let Some(first_space) =
@@ -220,6 +414,48 @@ impl ShadowNer {
                 category: PiiCategory::IndividualName,
                 is_ascii: false,
             });
+        }
+
+        // 7. Explicit Self-Introduction & Labelled Identity Cues (case-insensitive, EN + GR)
+        // Ensures lowercase introductions like "my name is donald j trump" redact even when AI NER is off.
+        for cap in EXPLICIT_IDENTITY_INTRO_RE.captures_iter(&clean_unicode) {
+            if let Some(mat) = cap.get(1) {
+                if let Some((start, end)) =
+                    prune_explicit_identity_span(&clean_unicode, mat.start(), mat.end())
+                {
+                    if !matches
+                        .iter()
+                        .any(|m| !m.is_ascii && m.start <= start && m.end >= end)
+                    {
+                        matches.push(ShadowMatch {
+                            start,
+                            end,
+                            label: "EXPLICIT_IDENTITY_NAME".to_string(),
+                            action: EnforcementAction::Redact,
+                            category: PiiCategory::IndividualName,
+                            is_ascii: false,
+                        });
+                    }
+                }
+            }
+        }
+        for cap in EXPLICIT_IDENTITY_INTRO_RE.captures_iter(&clean_ascii) {
+            if let Some(mat) = cap.get(1) {
+                if let Some((start, end)) =
+                    prune_explicit_identity_span(&clean_ascii, mat.start(), mat.end())
+                {
+                    if !matches.iter().any(|m| m.start <= start && m.end >= end) {
+                        matches.push(ShadowMatch {
+                            start,
+                            end,
+                            label: "EXPLICIT_IDENTITY_NAME".to_string(),
+                            action: EnforcementAction::Redact,
+                            category: PiiCategory::IndividualName,
+                            is_ascii: true,
+                        });
+                    }
+                }
+            }
         }
 
         matches.sort_by(|a, b| {

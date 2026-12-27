@@ -1,0 +1,840 @@
+use arc_swap::ArcSwap;
+use iw_core::crypto::{encode_local_bearer_verifier, generate_local_device_secrets};
+use iw_core::{
+    GroundingShield, PiiShield, ScrubbingReport, SessionContext, SovereignError, TokenMap,
+};
+use iw_warden::{PresetId, WardenEngine};
+use iw_worker::{
+    create_bridge_router_with_management, BridgeState, GroundingQueue, LocalSessionManager,
+    ManagementContext, WorkerStorage,
+};
+use secrecy::{ExposeSecret, SecretVec};
+use serde::Deserialize;
+use serde_json::json;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+struct DynamicPresetShield {
+    engine: ArcSwap<WardenEngine>,
+}
+
+#[async_trait::async_trait]
+impl PiiShield for DynamicPresetShield {
+    async fn sanitize_prompt(
+        &self,
+        input: &str,
+        session: Option<&SessionContext>,
+    ) -> Result<ScrubbingReport, SovereignError> {
+        let engine = self.engine.load();
+        engine.sanitize_prompt(input, session).await
+    }
+
+    async fn sanitize_prompt_opts(
+        &self,
+        input: &str,
+        session: Option<&SessionContext>,
+        check_injection: bool,
+    ) -> Result<ScrubbingReport, SovereignError> {
+        let engine = self.engine.load();
+        engine
+            .sanitize_prompt_opts(input, session, check_injection)
+            .await
+    }
+
+    fn restore_prompt(&self, response: &str, map: &TokenMap) -> Result<String, SovereignError> {
+        let engine = self.engine.load();
+        engine.restore_prompt(response, map)
+    }
+}
+
+impl GroundingShield for DynamicPresetShield {
+    fn seal_query(&self, query: &str, username: &str) -> Result<Vec<u8>, SovereignError> {
+        let engine = self.engine.load();
+        engine.seal_query(query, username)
+    }
+
+    fn unseal_query(&self, blob: &[u8], username: &str) -> Result<String, SovereignError> {
+        let engine = self.engine.load();
+        engine.unseal_query(blob, username)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StartShieldConfig {
+    #[serde(default)]
+    data_dir: Option<String>,
+    #[serde(default)]
+    bind_port: Option<u16>,
+    #[serde(default = "default_true")]
+    fallback_ephemeral_port: bool,
+    #[serde(default)]
+    pepper_hex: Option<String>,
+    #[serde(default)]
+    local_token: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    ai_enabled: bool,
+    #[serde(default)]
+    enable_mitm_proxy: bool,
+    #[serde(default)]
+    mitm_port: Option<u16>,
+    #[serde(default)]
+    custom_ai_hosts: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct RunningShield {
+    runtime: tokio::runtime::Runtime,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
+    mitm_handle: Option<iw_worker::mitm::MitmProxyHandle>,
+    dynamic_shield: Arc<DynamicPresetShield>,
+    bridge_state: Arc<BridgeState>,
+    mgmt: Arc<ManagementContext>,
+    queue: Arc<GroundingQueue>,
+    storage: Arc<WorkerStorage>,
+    pepper: Arc<SecretVec<u8>>,
+    local_token: String,
+    listen_addr: String,
+    port: u16,
+    mitm_port: Option<u16>,
+    pac_url: Option<String>,
+    ca_cert_path: Option<String>,
+    audit_db_path: String,
+    ai_enabled: bool,
+}
+
+#[derive(Clone)]
+struct ShieldCallHandle {
+    runtime_handle: tokio::runtime::Handle,
+    bridge_state: Arc<BridgeState>,
+    mgmt: Arc<ManagementContext>,
+    pepper: Arc<SecretVec<u8>>,
+    local_token: String,
+    listen_addr: String,
+    port: u16,
+    mitm_port: Option<u16>,
+    pac_url: Option<String>,
+    ca_cert_path: Option<String>,
+    audit_db_path: String,
+    ai_enabled: bool,
+}
+
+static SHIELD_INSTANCE: OnceLock<Mutex<Option<RunningShield>>> = OnceLock::new();
+
+fn shield_slot() -> &'static Mutex<Option<RunningShield>> {
+    SHIELD_INSTANCE.get_or_init(|| Mutex::new(None))
+}
+
+fn active_handle() -> Option<ShieldCallHandle> {
+    let guard = shield_slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|r| ShieldCallHandle {
+        runtime_handle: r.runtime.handle().clone(),
+        bridge_state: r.bridge_state.clone(),
+        mgmt: r.mgmt.clone(),
+        pepper: r.pepper.clone(),
+        local_token: r.local_token.clone(),
+        listen_addr: r.listen_addr.clone(),
+        port: r.port,
+        mitm_port: r.mitm_port,
+        pac_url: r.pac_url.clone(),
+        ca_cert_path: r.ca_cert_path.clone(),
+        audit_db_path: r.audit_db_path.clone(),
+        ai_enabled: r.ai_enabled,
+    })
+}
+
+fn error_json(msg: impl Into<String>) -> String {
+    json!({ "ok": false, "error": msg.into() }).to_string()
+}
+
+fn resolve_data_dir(config_dir: Option<&str>) -> Result<PathBuf, String> {
+    let dir = match config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => PathBuf::from(explicit),
+        None => std::env::temp_dir().join("ironwarden_on_device"),
+    };
+    std::fs::create_dir_all(dir.join("knowledge"))
+        .map_err(|e| format!("Failed to create data_dir '{}': {}", dir.display(), e))?;
+    Ok(dir)
+}
+
+fn resolve_secrets(cfg: &StartShieldConfig) -> Result<(Vec<u8>, String), String> {
+    let (default_pepper, default_token) = generate_local_device_secrets();
+    let pepper = match cfg
+        .pepper_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(hex_str) => {
+            let bytes = hex::decode(hex_str)
+                .map_err(|e| format!("Invalid pepper_hex (expected hex string): {}", e))?;
+            if bytes.len() < 32 {
+                return Err(format!(
+                    "pepper_hex must decode to at least 32 bytes (got {})",
+                    bytes.len()
+                ));
+            }
+            bytes
+        }
+        None => default_pepper,
+    };
+    let local_token = cfg
+        .local_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(default_token);
+    Ok((pepper, local_token))
+}
+
+fn current_preset(mgmt: &ManagementContext) -> PresetId {
+    mgmt.active_preset
+        .read()
+        .map(|g| *g)
+        .unwrap_or(PresetId::FullSovereign)
+}
+
+pub fn version_json() -> String {
+    json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
+pub fn start_shield_json(config_json: &str) -> String {
+    let cfg: StartShieldConfig = if config_json.trim().is_empty() {
+        StartShieldConfig::default()
+    } else {
+        match serde_json::from_str(config_json) {
+            Ok(c) => c,
+            Err(e) => return error_json(format!("Invalid config_json: {}", e)),
+        }
+    };
+
+    let mut slot = shield_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        let preset = current_preset(&existing.mgmt);
+        return json!({
+            "ok": true,
+            "running": true,
+            "already_running": true,
+            "listen_addr": existing.listen_addr,
+            "port": existing.port,
+            "mitm_running": existing.mitm_port.is_some(),
+            "mitm_port": existing.mitm_port,
+            "pac_url": existing.pac_url,
+            "ca_cert_path": existing.ca_cert_path,
+            "preset": preset.as_str(),
+            "pepper_hex": hex::encode(existing.pepper.expose_secret()),
+            "local_token": existing.local_token,
+            "audit_db_path": existing.audit_db_path,
+        })
+        .to_string();
+    }
+
+    let data_dir = match resolve_data_dir(cfg.data_dir.as_deref()) {
+        Ok(d) => d,
+        Err(e) => return error_json(e),
+    };
+    let (pepper_bytes, local_token) = match resolve_secrets(&cfg) {
+        Ok(pair) => pair,
+        Err(e) => return error_json(e),
+    };
+    let pepper_hex = hex::encode(&pepper_bytes);
+    let pepper = Arc::new(SecretVec::new(pepper_bytes));
+
+    let preset = match cfg
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match PresetId::from_id(raw) {
+            Some(p) => p,
+            None => return error_json(format!("Unknown preset '{}'", raw)),
+        },
+        None => PresetId::FullSovereign,
+    };
+
+    let ai_enabled = cfg.ai_enabled;
+    let initial_engine = match preset.compile_engine(&pepper, ai_enabled) {
+        Ok(e) => e,
+        Err(e) => return error_json(format!("Failed to compile preset engine: {}", e)),
+    };
+
+    let dynamic_shield = Arc::new(DynamicPresetShield {
+        engine: ArcSwap::from_pointee(initial_engine),
+    });
+    let shield: Arc<dyn PiiShield + Send + Sync> = dynamic_shield.clone();
+    let grounding_shield: Arc<dyn GroundingShield + Send + Sync> = dynamic_shield.clone();
+
+    let audit_db_path = data_dir.join("audit.db").to_string_lossy().into_owned();
+    let knowledge_path = data_dir.join("knowledge").to_string_lossy().into_owned();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return error_json(format!("Failed to create Tokio runtime: {}", e)),
+    };
+
+    let bind_port = cfg.bind_port.unwrap_or(8080);
+    let fallback_ephemeral = cfg.fallback_ephemeral_port;
+    let enable_mitm_proxy = cfg.enable_mitm_proxy;
+    let mitm_bind_port = cfg.mitm_port.unwrap_or(8081);
+    let custom_ai_hosts = cfg.custom_ai_hosts.clone();
+    let certs_dir = data_dir.join("certs");
+    let verifier_blob = SecretVec::new(encode_local_bearer_verifier(&local_token));
+
+    let init_res = runtime.block_on(async {
+        let pool = iw_worker::sqlite_pool::create_shared_pool(&audit_db_path, 8)?;
+        let queue = Arc::new(GroundingQueue::with_pool(
+            audit_db_path.clone(),
+            pool.clone(),
+            Arc::clone(&pepper),
+            Some(shield.clone()),
+            Some(grounding_shield.clone()),
+        )?);
+        let session_manager = LocalSessionManager::with_pool(
+            audit_db_path.clone(),
+            pool.clone(),
+            Arc::clone(&pepper),
+        )?;
+        let storage = Arc::new(
+            WorkerStorage::with_pool(
+                &audit_db_path,
+                &knowledge_path,
+                Arc::clone(&pepper),
+                pool,
+                Some((*queue).clone()),
+                None,
+            )
+            .await?,
+        );
+
+        let bridge_state = Arc::new(BridgeState {
+            shield: shield.clone(),
+            grounding_shield: grounding_shield.clone(),
+            queue: queue.clone(),
+            storage: storage.clone(),
+            session_manager,
+            jwt_public_key: verifier_blob,
+            ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            metrics: Arc::new(iw_worker::GatewayMetrics::new()),
+            http_client: BridgeState::default_http_client(),
+            pinned_clients: BridgeState::default_pinned_clients(),
+        });
+
+        let switch_shield = dynamic_shield.clone();
+        let switch_pepper = Arc::clone(&pepper);
+        let preset_switcher: iw_worker::PresetSwitchFn = Arc::new(move |new_preset: PresetId| {
+            let new_engine = new_preset.compile_engine(&switch_pepper, ai_enabled)?;
+            switch_shield.engine.store(Arc::new(new_engine));
+            Ok(())
+        });
+
+        let mgmt = Arc::new(ManagementContext {
+            active_preset: std::sync::RwLock::new(preset),
+            preset_switcher: Some(preset_switcher),
+            audit_db_path: Some(audit_db_path.clone()),
+            pepper: Some(Arc::clone(&pepper)),
+        });
+
+        let primary_addr = format!("127.0.0.1:{}", bind_port);
+        let listener = match tokio::net::TcpListener::bind(&primary_addr).await {
+            Ok(l) => l,
+            Err(primary_err) => {
+                if fallback_ephemeral && bind_port != 0 {
+                    tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| {
+                            SovereignError::InternalError(format!(
+                                "Failed to bind loopback port ({}) and ephemeral fallback ({})",
+                                primary_err, e
+                            ))
+                        })?
+                } else {
+                    return Err(SovereignError::InternalError(format!(
+                        "Failed to bind {}: {}",
+                        primary_addr, primary_err
+                    )));
+                }
+            }
+        };
+
+        let local_addr = listener.local_addr().map_err(|e| {
+            SovereignError::InternalError(format!("Failed to inspect bound address: {}", e))
+        })?;
+        let listen_addr = format!("http://{}", local_addr);
+        let bound_port = local_addr.port();
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let router = create_bridge_router_with_management(bridge_state.clone(), mgmt.clone());
+        let server_task = tokio::spawn(async move {
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            );
+            let _ = server
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let mitm_handle = if enable_mitm_proxy {
+            Some(
+                iw_worker::mitm::spawn_selective_mitm_proxy_with_custom_hosts(
+                    bridge_state.clone(),
+                    &certs_dir,
+                    mitm_bind_port,
+                    fallback_ephemeral,
+                    custom_ai_hosts,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        Ok::<_, SovereignError>((
+            bridge_state,
+            mgmt,
+            queue,
+            storage,
+            shutdown_tx,
+            server_task,
+            mitm_handle,
+            listen_addr,
+            bound_port,
+        ))
+    });
+
+    match init_res {
+        Ok((
+            bridge_state,
+            mgmt,
+            queue,
+            storage,
+            shutdown_tx,
+            server_task,
+            mitm_handle,
+            listen_addr,
+            port,
+        )) => {
+            let mitm_port = mitm_handle.as_ref().map(|h| h.port);
+            let pac_url = mitm_handle.as_ref().map(|h| h.pac_url.clone());
+            let ca_cert_path = mitm_handle
+                .as_ref()
+                .map(|h| h.ca_cert_path.to_string_lossy().into_owned());
+            *slot = Some(RunningShield {
+                runtime,
+                shutdown_tx: Some(shutdown_tx),
+                server_task: Some(server_task),
+                mitm_handle,
+                dynamic_shield,
+                bridge_state,
+                mgmt,
+                queue,
+                storage,
+                pepper,
+                local_token: local_token.clone(),
+                listen_addr: listen_addr.clone(),
+                port,
+                mitm_port,
+                pac_url: pac_url.clone(),
+                ca_cert_path: ca_cert_path.clone(),
+                audit_db_path: audit_db_path.clone(),
+                ai_enabled,
+            });
+            json!({
+                "ok": true,
+                "running": true,
+                "already_running": false,
+                "listen_addr": listen_addr,
+                "port": port,
+                "mitm_running": mitm_port.is_some(),
+                "mitm_port": mitm_port,
+                "pac_url": pac_url,
+                "ca_cert_path": ca_cert_path,
+                "preset": preset.as_str(),
+                "pepper_hex": pepper_hex,
+                "local_token": local_token,
+                "audit_db_path": audit_db_path,
+            })
+            .to_string()
+        }
+        Err(e) => {
+            runtime.shutdown_timeout(Duration::from_millis(250));
+            error_json(format!("Failed to start on-device shield: {}", e))
+        }
+    }
+}
+
+pub fn stop_shield_json() -> String {
+    let taken = {
+        let mut slot = shield_slot().lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+
+    let Some(mut running) = taken else {
+        return json!({ "ok": true, "running": false }).to_string();
+    };
+
+    if let Some(tx) = running.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+
+    running.runtime.block_on(async {
+        if let Some(mitm) = running.mitm_handle.take() {
+            mitm.shutdown().await;
+        }
+        if let Some(mut task) = running.server_task.take() {
+            if tokio::time::timeout(Duration::from_secs(1), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        running.queue.shutdown().await;
+        let _ = running.bridge_state.session_manager.flush_to_db().await;
+        running.storage.shutdown().await;
+    });
+
+    drop(running.bridge_state);
+    drop(running.storage);
+    drop(running.queue);
+    drop(running.dynamic_shield);
+    running.runtime.shutdown_timeout(Duration::from_millis(500));
+
+    json!({ "ok": true, "running": false }).to_string()
+}
+
+pub fn shield_status_json() -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": true,
+            "running": false,
+            "version": env!("CARGO_PKG_VERSION"),
+            "ocr_capabilities": iw_worker::ocr_capabilities(),
+        })
+        .to_string();
+    };
+
+    json!({
+        "ok": true,
+        "running": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "listen_addr": handle.listen_addr,
+        "port": handle.port,
+        "mitm_running": handle.mitm_port.is_some(),
+        "mitm_port": handle.mitm_port,
+        "pac_url": handle.pac_url,
+        "ca_cert_path": handle.ca_cert_path,
+        "preset": current_preset(&handle.mgmt).as_str(),
+        "uptime_seconds": handle.bridge_state.metrics.uptime_seconds(),
+        "prompts_scanned": handle.bridge_state.metrics.prompts_scanned.load(Ordering::Relaxed),
+        "pii_entities_redacted": handle.bridge_state.metrics.pii_entities_redacted.load(Ordering::Relaxed),
+        "injections_blocked": handle.bridge_state.metrics.injections_blocked.load(Ordering::Relaxed),
+        "recent_events": handle.bridge_state.metrics.recent_events(),
+        "ocr_capabilities": iw_worker::ocr_capabilities(),
+        "audit_db_path": handle.audit_db_path,
+        "ai_enabled": handle.ai_enabled,
+        "local_token": handle.local_token,
+    })
+    .to_string()
+}
+
+pub fn scrub_text_json(text: &str, session_id: &str) -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    let owner = if session_id.trim().is_empty() {
+        "local_device".to_string()
+    } else {
+        session_id.trim().to_string()
+    };
+
+    let res = handle.runtime_handle.block_on(async {
+        let session = handle
+            .bridge_state
+            .session_manager
+            .get_session(&owner)
+            .await?;
+        let report = handle
+            .bridge_state
+            .shield
+            .sanitize_prompt_opts(text, Some(&session), true)
+            .await?;
+        handle
+            .bridge_state
+            .storage
+            .log_audit_event(&report, text, &owner)
+            .await?;
+        if report.is_blocked {
+            handle
+                .bridge_state
+                .metrics
+                .injections_blocked
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if !report.token_map.is_empty() {
+            handle
+                .bridge_state
+                .metrics
+                .pii_entities_redacted
+                .fetch_add(report.token_map.len() as u64, Ordering::Relaxed);
+        }
+        handle
+            .bridge_state
+            .metrics
+            .record_redaction_event("on_device_ffi", &report);
+        let _ = handle
+            .bridge_state
+            .session_manager
+            .save_session(&owner, &session)
+            .await;
+        Ok::<_, SovereignError>(report)
+    });
+
+    match res {
+        Ok(report) => json!({
+            "ok": true,
+            "sanitized_text": report.sanitized_text,
+            "is_blocked": report.is_blocked,
+            "redaction_count": report.redactions.len(),
+            "redactions": report.redactions,
+            "token_map": report.token_map,
+        })
+        .to_string(),
+        Err(e) => error_json(e.to_string()),
+    }
+}
+
+pub fn restore_text_json(text: &str, session_id: &str) -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    let owner = if session_id.trim().is_empty() {
+        "local_device".to_string()
+    } else {
+        session_id.trim().to_string()
+    };
+
+    let res = handle.runtime_handle.block_on(async {
+        let session = handle
+            .bridge_state
+            .session_manager
+            .get_session(&owner)
+            .await?;
+        let token_map: TokenMap = session
+            .token_to_pii
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        handle.bridge_state.shield.restore_prompt(text, &token_map)
+    });
+
+    match res {
+        Ok(restored_text) => json!({
+            "ok": true,
+            "restored_text": restored_text,
+        })
+        .to_string(),
+        Err(e) => error_json(e.to_string()),
+    }
+}
+
+pub fn set_preset_json(preset_id: &str) -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    let Some(preset) = PresetId::from_id(preset_id) else {
+        return error_json(format!("Unknown preset '{}'", preset_id));
+    };
+
+    if let Some(ref switcher) = handle.mgmt.preset_switcher {
+        if let Err(e) = switcher(preset) {
+            return error_json(e.to_string());
+        }
+    }
+    if let Ok(mut guard) = handle.mgmt.active_preset.write() {
+        *guard = preset;
+    }
+
+    json!({
+        "ok": true,
+        "preset": preset.as_str(),
+        "name": preset.display_name(),
+    })
+    .to_string()
+}
+
+pub fn verify_audit_json() -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    match iw_worker::bridge::verify_audit_database(
+        &handle.audit_db_path,
+        handle.pepper.expose_secret(),
+    ) {
+        Ok(report) => json!({
+            "ok": true,
+            "configured": report.configured,
+            "chain_intact": report.chain_intact,
+            "verified_count": report.verified_count,
+            "archived_count": report.archived_count,
+            "gdpr_redacted_count": report.gdpr_redacted_count,
+            "failures": report.failures,
+        })
+        .to_string(),
+        Err(e) => error_json(e.to_string()),
+    }
+}
+
+fn into_c_string(s: String) -> *mut c_char {
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new(r#"{"ok":false,"error":"interior nul byte"}"#).unwrap())
+        .into_raw()
+}
+
+fn read_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
+    if ptr.is_null() {
+        return Err("null pointer".to_string());
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|e| format!("invalid UTF-8: {}", e))
+}
+
+fn safe_ffi_call<F: FnOnce() -> String + std::panic::UnwindSafe>(f: F) -> *mut c_char {
+    let out = std::panic::catch_unwind(f)
+        .unwrap_or_else(|_| error_json("internal panic inside ironwarden_ffi"));
+    into_c_string(out)
+}
+
+#[no_mangle]
+pub extern "C" fn iw_version() -> *mut c_char {
+    safe_ffi_call(version_json)
+}
+
+#[no_mangle]
+pub extern "C" fn iw_start_shield(config_json: *const c_char) -> *mut c_char {
+    safe_ffi_call(|| match read_c_str(config_json) {
+        Ok(s) => start_shield_json(s),
+        Err(e) => error_json(e),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iw_stop_shield() -> *mut c_char {
+    safe_ffi_call(stop_shield_json)
+}
+
+#[no_mangle]
+pub extern "C" fn iw_shield_status() -> *mut c_char {
+    safe_ffi_call(shield_status_json)
+}
+
+#[no_mangle]
+pub extern "C" fn iw_scrub_text(text: *const c_char, session_id: *const c_char) -> *mut c_char {
+    safe_ffi_call(|| {
+        let text_str = match read_c_str(text) {
+            Ok(s) => s,
+            Err(e) => return error_json(e),
+        };
+        let session_str = if session_id.is_null() {
+            "local_device"
+        } else {
+            match read_c_str(session_id) {
+                Ok(s) => s,
+                Err(e) => return error_json(e),
+            }
+        };
+        scrub_text_json(text_str, session_str)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iw_restore_text(text: *const c_char, session_id: *const c_char) -> *mut c_char {
+    safe_ffi_call(|| {
+        let text_str = match read_c_str(text) {
+            Ok(s) => s,
+            Err(e) => return error_json(e),
+        };
+        let session_str = if session_id.is_null() {
+            "local_device"
+        } else {
+            match read_c_str(session_id) {
+                Ok(s) => s,
+                Err(e) => return error_json(e),
+            }
+        };
+        restore_text_json(text_str, session_str)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iw_set_preset(preset_id: *const c_char) -> *mut c_char {
+    safe_ffi_call(|| match read_c_str(preset_id) {
+        Ok(s) => set_preset_json(s),
+        Err(e) => error_json(e),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iw_verify_audit() -> *mut c_char {
+    safe_ffi_call(verify_audit_json)
+}
+
+/// Frees a string previously returned by any `iw_*` C-ABI function.
+///
+/// # Safety
+/// `ptr` must be either null or a pointer returned by an `iw_*` function in this library,
+/// and must not be freed more than once.
+#[no_mangle]
+pub unsafe extern "C" fn iw_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        let _ = CString::from_raw(ptr);
+    }
+}

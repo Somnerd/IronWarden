@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 pub static GLOBAL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}][\u{03B1}-\u{03C9}\u{03AC}-\u{03CE}a-z]+(?:[\s\-\x27]+(?:(?:(?i:da|de|del|della|der|den|di|du|ter|ten|van|von|ibn|bin|al|el|la|le|des)|[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}]\.)[\s\-\x27]+)*[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}][\u{03B1}-\u{03C9}\u{03AC}-\u{03CE}a-z]+)+\b").unwrap()
+    Regex::new(r"\b[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}][\u{03B1}-\u{03C9}\u{03AC}-\u{03CE}a-z]+(?:[\s\-\x27]+(?:(?:(?i:da|de|del|della|der|den|di|du|ter|ten|van|von|ibn|bin|al|el|la|le|des)|[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}]\.?)[\s\-\x27]+)*[A-Z\u{0386}\u{0388}-\u{038A}\u{038C}\u{038E}-\u{03A1}\u{03A3}-\u{03A9}][\u{03B1}-\u{03C9}\u{03AC}-\u{03CE}a-z]+)+\b").unwrap()
 });
 
 pub static INITIAL_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -38,8 +38,12 @@ pub static ARABIC_MORPHOLOGICAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:al-|el-|ibn\s+|bin\s+)[a-z\u{0621}-\u{064A}]{3,}\b").unwrap()
 });
 
+pub static EXPLICIT_IDENTITY_INTRO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:\b(?:my\s+(?:full\s+|real\s+|first\s+|last\s+)?name\s+is|call\s+me|full\s+name\s*[:=]|patient\s+name\s*[:=]|client\s+name\s*[:=]|το\s+όνομ[άα]\s+μου\s+είναι|το\s+ονομ[άα]\s+μου\s+ειναι|με\s+λένε|με\s+λενε|ονομάζομαι|ονομαζομαι|ονοματεπώνυμο\s*[:=]|ονοματεπωνυμο\s*[:=])\s+)(['"]?[a-z\u{0386}-\u{03CE}]{2,}(?:[\s\-']+(?:[a-z\u{0386}-\u{03CE}]\.?|[a-z\u{0386}-\u{03CE}]{2,})){0,3}['"]?)(?:\b|$)"#).unwrap()
+});
+
 pub static CONVERSATIONAL_INTRO_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:\b(?:who\s+(?:is|was|are|were)|who's|tell\s+me\s+about|my\s+name\s+is|i\s+am|i'm|contact|(?:my\s+)?(?:friend|colleague|coworker|partner|brother|sister|wife|husband|boss|manager)|(?:email|send|forward)\s+(?:the\s+[\w\s]+\s+)?(?:directly\s+)?to|email|ping|dm|ask|cc|attn[:\.]?|per|patient|client|mr\.?|mrs\.?|ms\.?|dr\.?|directly\s+to)\s+|@)(['"]?[a-z\u{0386}-\u{03CE}]{2,}(?:[\s\-']+[a-z\u{0386}-\u{03CE}]{2,}){0,2}['"]?)\b"#).unwrap()
+    Regex::new(r#"(?i)(?:\b(?:who\s+(?:is|was|are|were)|who's|tell\s+me\s+about|my\s+name\s+is|i\s+am|i'm|contact|(?:my\s+)?(?:friend|colleague|coworker|partner|brother|sister|wife|husband|boss|manager)|(?:email|send|forward)\s+(?:the\s+[\w\s]+\s+)?(?:directly\s+)?to|email|ping|dm|ask|cc|attn[:\.]?|per|patient|client|mr\.?|mrs\.?|ms\.?|dr\.?|directly\s+to)\s+|@)(['"]?[a-z\u{0386}-\u{03CE}]{2,}(?:[\s\-']+(?:[a-z\u{0386}-\u{03CE}]\.?|[a-z\u{0386}-\u{03CE}]{2,})){0,3}['"]?)(?:\b|$)"#).unwrap()
 });
 
 pub static LOWERCASE_STOPWORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {

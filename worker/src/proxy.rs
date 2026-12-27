@@ -97,36 +97,48 @@ pub async fn authenticate_claims(
         .and_then(|h| h.strip_prefix("Bearer "))
         .ok_or((StatusCode::UNAUTHORIZED, "Missing Bearer Token".to_string()))?;
 
-    let aud = match std::env::var("WARDEN_JWT_AUDIENCE") {
-        Ok(v) => v,
-        Err(_) if policy.require_strict_aud_iss => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "WARDEN_JWT_AUDIENCE environment variable is strictly required.".to_string(),
-            ));
-        }
-        Err(_) => "ironwarden".to_string(),
-    };
-    let iss = match std::env::var("WARDEN_JWT_ISSUER") {
-        Ok(v) => v,
-        Err(_) if policy.require_strict_aud_iss => {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "WARDEN_JWT_ISSUER environment variable is strictly required.".to_string(),
-            ));
-        }
-        Err(_) => "ironwarden".to_string(),
-    };
+    let claims = if iw_core::crypto::is_local_bearer_verifier(jwt_public_key.expose_secret()) {
+        iw_core::crypto::verify_local_bearer_token(token, jwt_public_key.expose_secret()).map_err(
+            |e| match e {
+                SovereignError::UnauthorizedAccess(msg) => (StatusCode::UNAUTHORIZED, msg),
+                other => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Auth failed: {}", other),
+                ),
+            },
+        )?
+    } else {
+        let aud = match std::env::var("WARDEN_JWT_AUDIENCE") {
+            Ok(v) => v,
+            Err(_) if policy.require_strict_aud_iss => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "WARDEN_JWT_AUDIENCE environment variable is strictly required.".to_string(),
+                ));
+            }
+            Err(_) => "ironwarden".to_string(),
+        };
+        let iss = match std::env::var("WARDEN_JWT_ISSUER") {
+            Ok(v) => v,
+            Err(_) if policy.require_strict_aud_iss => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "WARDEN_JWT_ISSUER environment variable is strictly required.".to_string(),
+                ));
+            }
+            Err(_) => "ironwarden".to_string(),
+        };
 
-    let claims = JwtVerifier::verify(token, jwt_public_key.expose_secret(), &aud, &iss).map_err(
-        |e| match e {
-            SovereignError::UnauthorizedAccess(msg) => (StatusCode::UNAUTHORIZED, msg),
-            other => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Auth failed: {}", other),
-            ),
-        },
-    )?;
+        JwtVerifier::verify(token, jwt_public_key.expose_secret(), &aud, &iss).map_err(
+            |e| match e {
+                SovereignError::UnauthorizedAccess(msg) => (StatusCode::UNAUTHORIZED, msg),
+                other => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Auth failed: {}", other),
+                ),
+            },
+        )?
+    };
 
     if !policy.required_roles.is_empty() {
         let has_required_role = claims

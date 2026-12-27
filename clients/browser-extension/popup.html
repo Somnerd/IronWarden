@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IronWarden Privacy Shield</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>IronWarden</h1>
+        <p class="subtitle">On-Device Pre-TLS AI Shield</p>
+      </div>
+      <span id="statusBadge" class="badge badge-off">DISCONNECTED</span>
+    </header>
+
+    <section class="card row-between">
+      <div>
+        <div class="label">Protect ChatGPT, Claude &amp; Gemini</div>
+        <div class="hint">Scrubs PII locally before send &amp; restores live</div>
+      </div>
+      <label class="switch">
+        <input id="enabledToggle" type="checkbox" checked />
+        <span class="slider"></span>
+      </label>
+    </section>
+
+    <section class="metrics">
+      <div class="metric-card">
+        <div id="scannedCount" class="metric-value">0</div>
+        <div class="metric-label">Scanned</div>
+      </div>
+      <div class="metric-card">
+        <div id="redactedCount" class="metric-value emerald">0</div>
+        <div class="metric-label">Redacted</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <label class="field-label" for="presetSelect">Active Preset</label>
+      <select id="presetSelect">
+        <option value="full_sovereign">Full Sovereign</option>
+        <option value="greek_eu">Greek &amp; EU</option>
+        <option value="gdpr">GDPR</option>
+        <option value="hipaa">HIPAA / Medical</option>
+        <option value="pci_dss">PCI-DSS / Payment</option>
+      </select>
+    </section>
+
+    <section class="card">
+      <div class="label">Local Desktop Pairing</div>
+      <div class="hint" style="margin-bottom: 8px;">
+        Open IronWarden Desktop, toggle Shield ON, click <b>Copy Extension Token</b>, and paste below once.
+      </div>
+      <div class="field-row">
+        <input id="portInput" type="number" min="1" max="65535" value="8080" placeholder="Port" />
+        <input id="tokenInput" type="password" placeholder="iw_local_..." />
+      </div>
+      <button id="saveBtn" class="btn-primary">Test &amp; Save Connection</button>
+      <div id="feedback" class="feedback"></div>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

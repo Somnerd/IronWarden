@@ -5,6 +5,7 @@ pub mod constants;
 pub mod crypto;
 pub mod error;
 pub mod fips;
+pub mod platform;
 pub mod traits;
 
 pub use constants::*;
