@@ -159,4 +159,43 @@ impl PresetId {
     ) -> Result<WardenEngine, SovereignError> {
         self.build_warden_config(ai_enabled)?.compile_engine(pepper)
     }
+
+    /// Compiles this preset after optionally merging enterprise policy YAML rules and heuristics.
+    /// Extra rules with an existing `rule.id` replace the preset rule; new rules are appended.
+    pub fn compile_engine_with_extra_yaml(
+        &self,
+        pepper: &SecretVec<u8>,
+        ai_enabled: bool,
+        extra_yaml: Option<&str>,
+    ) -> Result<WardenEngine, SovereignError> {
+        let mut config = self.build_warden_config(ai_enabled)?;
+        if let Some(y) = extra_yaml.map(str::trim).filter(|s| !s.is_empty()) {
+            let extra: WardenConfig = serde_yml::from_str(y).map_err(|e| {
+                SovereignError::ConfigError(format!(
+                    "Failed to parse extra enterprise policy YAML for '{}': {}",
+                    self.as_str(),
+                    e
+                ))
+            })?;
+            for rule in extra.rules {
+                if let Some(pos) = config.rules.iter().position(|r| r.id == rule.id) {
+                    config.rules[pos] = rule;
+                } else {
+                    config.rules.push(rule);
+                }
+            }
+            for heuristic in extra.heuristics {
+                if let Some(pos) = config
+                    .heuristics
+                    .iter()
+                    .position(|h| h.label == heuristic.label && h.pattern == heuristic.pattern)
+                {
+                    config.heuristics[pos] = heuristic;
+                } else {
+                    config.heuristics.push(heuristic);
+                }
+            }
+        }
+        config.compile_engine(pepper)
+    }
 }

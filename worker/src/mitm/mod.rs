@@ -2,13 +2,15 @@ pub mod certs;
 pub mod scrub_formats;
 
 use crate::bridge::BridgeState;
+use arc_swap::ArcSwap;
 use certs::LocalCaAuthority;
 use iw_core::{ScrubbingReport, SovereignError, TokenMap};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use scrub_formats::{
-    is_inspected_ai_host_with_custom, is_prompt_endpoint, normalize_custom_host,
-    scrub_provider_request, StreamRestorer, INSPECTED_AI_HOSTS, INSPECTED_AI_SUFFIXES,
+    is_blocked_ai_host, is_inspected_ai_host_with_custom, is_prompt_endpoint,
+    normalize_custom_host, scrub_provider_request, StreamRestorer, INSPECTED_AI_HOSTS,
+    INSPECTED_AI_SUFFIXES,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -21,6 +23,40 @@ use tracing::{debug, info, warn};
 
 const MAX_HEADER_BYTES: usize = 256 * 1024;
 const MAX_INSPECT_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Dynamically swappable host policy for the Selective AI MITM proxy.
+#[derive(Debug, Clone, Default)]
+pub struct MitmHostPolicy {
+    pub custom_ai_hosts: Vec<String>,
+    pub blocked_ai_hosts: Vec<String>,
+}
+
+impl MitmHostPolicy {
+    pub fn new(custom_ai_hosts: Vec<String>, blocked_ai_hosts: Vec<String>) -> Self {
+        let mut custom = Vec::new();
+        for raw in custom_ai_hosts {
+            if let Some(norm) = normalize_custom_host(&raw) {
+                if !custom.contains(&norm) {
+                    custom.push(norm);
+                }
+            }
+        }
+        let mut blocked = Vec::new();
+        for raw in blocked_ai_hosts {
+            if let Some(norm) = normalize_custom_host(&raw) {
+                if !blocked.contains(&norm) {
+                    blocked.push(norm);
+                }
+            }
+        }
+        Self {
+            custom_ai_hosts: custom,
+            blocked_ai_hosts: blocked,
+        }
+    }
+}
+
+pub type DynamicMitmPolicy = Arc<ArcSwap<MitmHostPolicy>>;
 
 pub struct MitmProxyHandle {
     pub port: u16,
@@ -55,13 +91,24 @@ pub fn render_pac_script(port: u16) -> String {
 
 /// Generates a Selective AI PAC file including enterprise wildcard suffixes and validated custom AI domains.
 pub fn render_pac_script_with_custom(port: u16, custom_hosts: &[String]) -> String {
+    render_pac_script_with_policy(
+        port,
+        &MitmHostPolicy {
+            custom_ai_hosts: custom_hosts.to_vec(),
+            blocked_ai_hosts: Vec::new(),
+        },
+    )
+}
+
+/// Generates a Selective AI PAC file including custom AI domains and managed blocked shadow-AI domains.
+pub fn render_pac_script_with_policy(port: u16, policy: &MitmHostPolicy) -> String {
     let mut exact_hosts: Vec<String> = INSPECTED_AI_HOSTS.iter().map(|s| s.to_string()).collect();
     let mut suffixes: Vec<String> = INSPECTED_AI_SUFFIXES
         .iter()
         .map(|s| s.to_string())
         .collect();
 
-    for raw in custom_hosts {
+    for raw in &policy.custom_ai_hosts {
         let Some(norm) = normalize_custom_host(raw) else {
             continue;
         };
@@ -75,6 +122,21 @@ pub fn render_pac_script_with_custom(port: u16, custom_hosts: &[String]) -> Stri
             }
         } else if !exact_hosts.iter().any(|h| h == &norm) {
             exact_hosts.push(norm);
+        }
+    }
+
+    // Route blocked shadow-AI domains (and their subdomains) through loopback proxy so 403 enforcement runs.
+    for raw in &policy.blocked_ai_hosts {
+        let Some(norm) = normalize_custom_host(raw) else {
+            continue;
+        };
+        let base = norm.strip_prefix("*.").unwrap_or(norm.as_str());
+        if !exact_hosts.iter().any(|h| h == base) {
+            exact_hosts.push(base.to_string());
+        }
+        let dot_suf = format!(".{}", base);
+        if !suffixes.iter().any(|s| s == &dot_suf) {
+            suffixes.push(dot_suf);
         }
     }
 
@@ -146,14 +208,30 @@ pub async fn spawn_selective_mitm_proxy_with_custom_hosts(
     fallback_ephemeral: bool,
     custom_ai_hosts: Vec<String>,
 ) -> Result<MitmProxyHandle, SovereignError> {
+    let policy = Arc::new(ArcSwap::from_pointee(MitmHostPolicy::new(
+        custom_ai_hosts,
+        Vec::new(),
+    )));
+    spawn_selective_mitm_proxy_with_policy(
+        bridge_state,
+        certs_dir,
+        preferred_port,
+        fallback_ephemeral,
+        policy,
+    )
+    .await
+}
+
+/// Spawns IronWarden's loopback selective AI proxy with a dynamically swappable host policy.
+pub async fn spawn_selective_mitm_proxy_with_policy(
+    bridge_state: Arc<BridgeState>,
+    certs_dir: &Path,
+    preferred_port: u16,
+    fallback_ephemeral: bool,
+    policy: DynamicMitmPolicy,
+) -> Result<MitmProxyHandle, SovereignError> {
     let ca = Arc::new(LocalCaAuthority::load_or_create(certs_dir)?);
     let upstream_tls = build_upstream_tls_connector()?;
-    let custom_hosts: Arc<Vec<String>> = Arc::new(
-        custom_ai_hosts
-            .into_iter()
-            .filter_map(|h| normalize_custom_host(&h))
-            .collect(),
-    );
 
     let primary_addr = format!("127.0.0.1:{}", preferred_port);
     let listener = match TcpListener::bind(&primary_addr).await {
@@ -212,11 +290,11 @@ pub async fn spawn_selective_mitm_proxy_with_custom_hosts(
                             let tls_c = upstream_tls.clone();
                             let trace_c = trace_log_path.clone();
                             let tokens_c = Arc::clone(&shared_tokens);
-                            let custom_c = Arc::clone(&custom_hosts);
+                            let policy_c = Arc::clone(&policy);
                             tokio::spawn(async move {
                                 if let Err(e) = handle_client(
                                     stream, bound_port, ca_c, state_c, tls_c, trace_c, tokens_c,
-                                    custom_c,
+                                    policy_c,
                                 )
                                 .await
                                 {
@@ -243,6 +321,37 @@ pub async fn spawn_selective_mitm_proxy_with_custom_hosts(
     })
 }
 
+fn build_managed_block_response(host: &str) -> String {
+    let body = serde_json::json!({
+        "error": "Blocked by IronWarden Managed Organization Policy",
+        "host": host,
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn record_managed_block(bridge: &BridgeState, host: &str) {
+    bridge
+        .metrics
+        .injections_blocked
+        .fetch_add(1, Ordering::Relaxed);
+    let blocked_report = ScrubbingReport {
+        sanitized_text: String::new(),
+        is_blocked: true,
+        redactions: Vec::new(),
+        token_map: TokenMap::new(),
+        potential_misses: Vec::new(),
+        execution_time_ms: 0,
+    };
+    bridge
+        .metrics
+        .record_redaction_event(&format!("managed_policy_block:{}", host), &blocked_report);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
@@ -252,7 +361,7 @@ async fn handle_client(
     upstream_tls: TlsConnector,
     trace_log_path: PathBuf,
     shared_tokens: Arc<std::sync::RwLock<TokenMap>>,
-    custom_hosts: Arc<Vec<String>>,
+    policy: DynamicMitmPolicy,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream);
     let head_bytes = read_http_head(&mut reader).await?;
@@ -274,7 +383,8 @@ async fn handle_client(
 
     // 1. PAC file & local Root CA download endpoints on loopback
     if method.eq_ignore_ascii_case("GET") && path == "/proxy.pac" {
-        let pac = render_pac_script_with_custom(bound_port, &custom_hosts);
+        let active_policy = policy.load();
+        let pac = render_pac_script_with_policy(bound_port, &active_policy);
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             pac.len(),
@@ -311,9 +421,21 @@ async fn handle_client(
 
     let (host, port) = parse_authority(path)?;
     let mut client_tcp = reader.into_inner();
+    let active_policy = policy.load();
+
+    // Managed shadow-AI blocklist enforcement: refuse tunnel before any upstream connection.
+    if is_blocked_ai_host(&host, &active_policy.blocked_ai_hosts) {
+        record_managed_block(bridge.as_ref(), &host);
+        let resp = build_managed_block_response(&host);
+        client_tcp
+            .write_all(resp.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     // Non-AI hosts or non-443 ports: zero-touch raw TCP tunnel (never MITM non-AI traffic!).
-    if port != 443 || !is_inspected_ai_host_with_custom(&host, &custom_hosts) {
+    if port != 443 || !is_inspected_ai_host_with_custom(&host, &active_policy.custom_ai_hosts) {
         let mut upstream = TcpStream::connect((host.as_str(), port))
             .await
             .map_err(|e| format!("Upstream TCP connect failed for {}:{}: {}", host, port, e))?;
@@ -357,6 +479,7 @@ async fn handle_client(
         bridge,
         &trace_log_path,
         shared_tokens,
+        policy,
     )
     .await
 }
@@ -405,6 +528,7 @@ async fn relay_inspected_http1<C, U>(
     bridge: Arc<BridgeState>,
     trace_log_path: &Path,
     shared_tokens: Arc<std::sync::RwLock<TokenMap>>,
+    policy: DynamicMitmPolicy,
 ) -> Result<(), String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -416,6 +540,15 @@ where
     loop {
         let req_head = read_http_head(&mut client_reader).await?;
         if req_head.is_empty() {
+            break;
+        }
+
+        // Re-check dynamic managed blocklist on keep-alive tunnels.
+        if is_blocked_ai_host(host, &policy.load().blocked_ai_hosts) {
+            record_managed_block(bridge.as_ref(), host);
+            let resp = build_managed_block_response(host);
+            let _ = client_reader.get_mut().write_all(resp.as_bytes()).await;
+            let _ = client_reader.get_mut().flush().await;
             break;
         }
 
@@ -511,6 +644,21 @@ where
                         bridge
                             .metrics
                             .record_redaction_event(&format!("mitm_proxy:{}", host), &synth_report);
+                        let path_clean = path.split('?').next().unwrap_or(&path);
+                        if let Err(e) = bridge
+                            .storage
+                            .log_audit_event(
+                                &synth_report,
+                                &format!(
+                                    "[MITM_SCRUB host={} path={} count={}]",
+                                    host, path_clean, redaction_count_log
+                                ),
+                                "local_device",
+                            )
+                            .await
+                        {
+                            warn!("Failed to record MITM audit event for {}: {}", host, e);
+                        }
                     }
                 }
                 Err(e) => {

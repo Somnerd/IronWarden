@@ -3,8 +3,9 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ironwarden_ffi::{
-    iw_free_string, iw_restore_text, iw_scrub_text, iw_set_preset, iw_shield_status,
-    iw_start_shield, iw_stop_shield, iw_verify_audit, iw_version,
+    iw_apply_managed_policy, iw_clear_managed_policy, iw_free_string, iw_restore_text,
+    iw_scrub_text, iw_set_preset, iw_shield_status, iw_start_shield, iw_stop_shield,
+    iw_verify_audit, iw_version,
 };
 use iw_core::crypto::{
     encode_local_bearer_verifier, generate_local_device_secrets, is_local_bearer_verifier,
@@ -198,6 +199,7 @@ async fn test_management_api_and_loopback_peer_guard() {
         preset_switcher: None,
         audit_db_path: Some(db_path),
         pepper: Some(Arc::clone(&pepper)),
+        managed_state: std::sync::RwLock::new(worker::ManagedRuntimeState::default()),
     });
     let app = create_bridge_router_with_management(state, mgmt);
     let auth_header = format!("Bearer {local_token}");
@@ -777,4 +779,390 @@ fn test_selective_mitm_ca_pac_and_provider_scrubbing() {
 
     let stopped = take_json(iw_stop_shield());
     assert_eq!(stopped["ok"], true);
+}
+
+#[test]
+fn test_managed_policy_extra_rules_preset_lock_and_clear() {
+    let _guard = FFI_SINGLETON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = take_json(iw_stop_shield());
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = CString::new(
+        json!({
+            "data_dir": tmp.path().to_string_lossy(),
+            "bind_port": 0,
+            "enable_mitm_proxy": true,
+            "mitm_port": 0,
+            "preset": "full_sovereign",
+            "ai_enabled": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let started = take_json(iw_start_shield(cfg.as_ptr()));
+    assert_eq!(started["ok"], true, "start failed: {started}");
+    let listen_addr = started["listen_addr"].as_str().unwrap().to_string();
+    let local_token = started["local_token"].as_str().unwrap().to_string();
+    let pac_url = started["pac_url"].as_str().unwrap().to_string();
+
+    // (a) Apply managed policy with custom rule ACME-[0-9]{6}, locked_preset: "hipaa", and blocked host
+    let extra_yaml = r#"
+rules:
+  - id: acme_ticket
+    pattern: "ACME-[0-9]{6}"
+    type: Regex
+    action: Redact
+    category: InternalAsset
+"#;
+    let policy_json = CString::new(
+        json!({
+            "enabled": true,
+            "org_id": "org_acme",
+            "org_name": "Acme Corp",
+            "policy_version": 2,
+            "mode": "hybrid_enforced",
+            "locked_preset": "hipaa",
+            "extra_rules_yaml": extra_yaml,
+            "custom_ai_hosts": ["llm.acme.internal"],
+            "blocked_ai_hosts": ["deepseek.com"],
+            "gateway_url": null,
+            "remote_audit_endpoint": "http://127.0.0.1:9/audit/ingest",
+            "remote_audit_token": "iw_dev_dummy_token"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = take_json(iw_apply_managed_policy(policy_json.as_ptr()));
+    assert_eq!(
+        applied["ok"], true,
+        "apply managed policy failed: {applied}"
+    );
+    assert_eq!(applied["managed"], true);
+    assert_eq!(applied["locked_preset"], "hipaa");
+    assert_eq!(applied["remote_audit_active"], true);
+
+    // Extra rule must redact ACME-123456
+    let acme_input = CString::new("Internal ticket ACME-123456 needs review").unwrap();
+    let sess = CString::new("managed_sess").unwrap();
+    let scrubbed = take_json(iw_scrub_text(acme_input.as_ptr(), sess.as_ptr()));
+    assert_eq!(scrubbed["ok"], true, "scrub failed: {scrubbed}");
+    let sanitized = scrubbed["sanitized_text"].as_str().unwrap();
+    assert!(
+        !sanitized.contains("ACME-123456"),
+        "expected ACME-123456 to be redacted, got: {sanitized}"
+    );
+
+    // Locked preset rejects iw_set_preset("gdpr")
+    let gdpr_c = CString::new("gdpr").unwrap();
+    let rejected = take_json(iw_set_preset(gdpr_c.as_ptr()));
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(
+        rejected["error"].as_str().unwrap(),
+        "Preset is locked by organization policy"
+    );
+
+    // Status exposes all required managed fields via FFI and HTTP /api/v1/status
+    let ffi_status = take_json(iw_shield_status());
+    assert_eq!(ffi_status["managed"], true);
+    assert_eq!(ffi_status["managed_org_name"], "Acme Corp");
+    assert_eq!(ffi_status["managed_policy_version"], 2);
+    assert_eq!(ffi_status["managed_mode"], "hybrid_enforced");
+    assert_eq!(ffi_status["locked_preset"], "hipaa");
+    assert_eq!(ffi_status["remote_audit_active"], true);
+    assert_eq!(ffi_status["blocked_ai_hosts"], json!(["deepseek.com"]));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::new();
+        let http_status: Value = client
+            .get(format!("{listen_addr}/api/v1/status"))
+            .bearer_auth(&local_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(http_status["managed"], true);
+        assert_eq!(http_status["managed_org_name"], "Acme Corp");
+        assert_eq!(http_status["managed_policy_version"], 2);
+        assert_eq!(http_status["managed_mode"], "hybrid_enforced");
+        assert_eq!(http_status["locked_preset"], "hipaa");
+        assert_eq!(http_status["remote_audit_active"], true);
+        assert_eq!(http_status["blocked_ai_hosts"], json!(["deepseek.com"]));
+
+        // HTTP preset switch must return 403 FORBIDDEN when locked
+        let lock_resp = client
+            .post(format!("{listen_addr}/api/v1/presets/select"))
+            .bearer_auth(&local_token)
+            .json(&json!({ "preset": "gdpr" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lock_resp.status(), StatusCode::FORBIDDEN);
+
+        // PAC script contains custom and blocked hosts dynamically
+        let pac_text = client
+            .get(&pac_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(pac_text.contains("llm.acme.internal"));
+        assert!(pac_text.contains("deepseek.com"));
+        assert!(pac_text.contains(".deepseek.com"));
+    });
+
+    // (d) Clear managed policy unlocks preset switching and disables remote forwarding
+    let cleared = take_json(iw_clear_managed_policy());
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["managed"], false);
+    assert_eq!(cleared["managed_mode"], "unmanaged");
+    assert_eq!(cleared["remote_audit_active"], false);
+
+    let unlocked_switch = take_json(iw_set_preset(gdpr_c.as_ptr()));
+    assert_eq!(unlocked_switch["ok"], true);
+    assert_eq!(unlocked_switch["preset"], "gdpr");
+
+    let status_after = take_json(iw_shield_status());
+    assert_eq!(status_after["managed"], false);
+    assert_eq!(status_after["locked_preset"], Value::Null);
+    assert_eq!(status_after["remote_audit_active"], false);
+    assert_eq!(status_after["blocked_ai_hosts"], json!([]));
+
+    let _ = take_json(iw_stop_shield());
+}
+
+#[tokio::test]
+async fn test_dynamic_remote_forwarder_streams_encrypted_audit_payload() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::Json;
+    use axum::Router;
+    use secrecy::SecretString;
+    use tokio::sync::Mutex;
+    use worker::audit::{AsyncAuditor, DynamicRemoteForwarder, RemoteAuditForwarder};
+
+    let received: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_srv = Arc::clone(&received);
+    let app = Router::new().route(
+        "/api/v1/managed/audit/ingest",
+        post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+            let store = Arc::clone(&received_srv);
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                store.lock().await.push((auth, payload));
+                (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "ingested": true })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp
+        .path()
+        .join("dyn_audit.db")
+        .to_string_lossy()
+        .into_owned();
+    let pepper = SecretVec::new(vec![0x42u8; 32]);
+    let dyn_fwd = Arc::new(DynamicRemoteForwarder::new());
+    assert!(!dyn_fwd.is_active());
+
+    let auditor = AsyncAuditor::spawn(&db_path, pepper, Some(dyn_fwd.clone()))
+        .await
+        .unwrap();
+
+    let report = iw_core::ScrubbingReport {
+        sanitized_text: "redacted".to_string(),
+        is_blocked: false,
+        redactions: Vec::new(),
+        token_map: iw_core::TokenMap::new(),
+        potential_misses: Vec::new(),
+        execution_time_ms: 3,
+    };
+
+    // Inactive forwarder must not send anything
+    auditor
+        .log_report(
+            report.clone(),
+            "raw before enable".to_string(),
+            "alice".to_string(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(received.lock().await.is_empty());
+
+    // Hot-enable forwarder -> next audit event streams encrypted payload
+    let endpoint = format!("http://{addr}/api/v1/managed/audit/ingest");
+    dyn_fwd.set(endpoint, SecretString::new("iw_dev_secret_123".to_string()));
+    assert!(dyn_fwd.is_active());
+
+    auditor
+        .log_report(report, "raw after enable".to_string(), "bob".to_string())
+        .await
+        .unwrap();
+
+    let mut got = None;
+    for _ in 0..40 {
+        let guard = received.lock().await;
+        if !guard.is_empty() {
+            got = Some(guard[0].clone());
+            break;
+        }
+        drop(guard);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let (auth, payload) = got.expect("expected mock audit sink to receive encrypted payload");
+    assert_eq!(auth, "Bearer iw_dev_secret_123");
+    assert!(payload["ciphertext"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(payload["nonce"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(payload["integrity_hash"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(payload["username"], "bob");
+    assert_eq!(payload["is_blocked"], false);
+    assert_eq!(payload["execution_time_ms"], 3);
+
+    // Clear disables forwarding again
+    dyn_fwd.clear();
+    assert!(!dyn_fwd.is_active());
+
+    auditor.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_mitm_blocked_ai_hosts_returns_403_and_updates_pac_and_metrics() {
+    use arc_swap::ArcSwap;
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use worker::mitm::{
+        render_pac_script_with_policy, spawn_selective_mitm_proxy_with_policy, DynamicMitmPolicy,
+        MitmHostPolicy,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp
+        .path()
+        .join("mitm_block.db")
+        .to_string_lossy()
+        .into_owned();
+    let knowledge_path = tmp.path().join("knowledge").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&knowledge_path).unwrap();
+
+    let (pepper_raw, local_token) = generate_local_device_secrets();
+    let pepper = Arc::new(SecretVec::new(pepper_raw));
+    let engine = Arc::new(
+        PresetId::FullSovereign
+            .compile_engine(&pepper, false)
+            .unwrap(),
+    );
+    let pool = worker::sqlite_pool::create_shared_pool(&db_path, 4).unwrap();
+    let queue = Arc::new(
+        GroundingQueue::with_pool(
+            db_path.clone(),
+            pool.clone(),
+            Arc::clone(&pepper),
+            Some(engine.clone()),
+            Some(engine.clone()),
+        )
+        .unwrap(),
+    );
+    let session_manager =
+        LocalSessionManager::with_pool(db_path.clone(), pool.clone(), Arc::clone(&pepper)).unwrap();
+    let storage = Arc::new(
+        WorkerStorage::with_pool(
+            &db_path,
+            &knowledge_path,
+            Arc::clone(&pepper),
+            pool,
+            Some((*queue).clone()),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let bridge = Arc::new(BridgeState {
+        shield: engine.clone(),
+        grounding_shield: engine,
+        queue: queue.clone(),
+        storage: storage.clone(),
+        session_manager,
+        jwt_public_key: SecretVec::new(encode_local_bearer_verifier(&local_token)),
+        ingress_semaphore: Arc::new(tokio::sync::Semaphore::new(16)),
+        metrics: Arc::new(worker::GatewayMetrics::new()),
+        http_client: BridgeState::default_http_client(),
+        pinned_clients: BridgeState::default_pinned_clients(),
+    });
+
+    let policy: DynamicMitmPolicy = Arc::new(ArcSwap::from_pointee(MitmHostPolicy::new(
+        Vec::new(),
+        vec!["shadow-ai.example".to_string()],
+    )));
+    let pac = render_pac_script_with_policy(9999, &policy.load());
+    assert!(pac.contains("shadow-ai.example"));
+    assert!(pac.contains(".shadow-ai.example"));
+
+    let handle = spawn_selective_mitm_proxy_with_policy(
+        bridge.clone(),
+        &tmp.path().join("certs"),
+        0,
+        true,
+        policy,
+    )
+    .await
+    .unwrap();
+
+    // Send raw CONNECT for a subdomain of blocked host -> must return 403 and increment injections_blocked
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", handle.port))
+        .await
+        .unwrap();
+    tcp.write_all(
+        b"CONNECT chat.shadow-ai.example:443 HTTP/1.1\r\nHost: chat.shadow-ai.example:443\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut resp_buf = Vec::new();
+    tcp.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 Forbidden, got: {resp_str}"
+    );
+    assert!(resp_str.contains("Blocked by IronWarden Managed Organization Policy"));
+    assert!(resp_str.contains("chat.shadow-ai.example"));
+    assert_eq!(bridge.metrics.injections_blocked.load(Ordering::Relaxed), 1);
+
+    let events = bridge.metrics.recent_events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].is_blocked);
+    assert_eq!(
+        events[0].source,
+        "managed_policy_block:chat.shadow-ai.example"
+    );
+
+    handle.shutdown().await;
+    queue.shutdown().await;
+    storage.shutdown().await;
 }

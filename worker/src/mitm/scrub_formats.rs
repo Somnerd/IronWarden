@@ -155,6 +155,26 @@ pub fn is_inspected_ai_host_with_custom(host: &str, custom_hosts: &[String]) -> 
     false
 }
 
+/// Returns true when `host` matches any managed `blocked_hosts` entry
+/// (exact domain, wildcard `*.domain.com`, or subdomain of a plain domain like `deepseek.com`).
+pub fn is_blocked_ai_host(host: &str, blocked_hosts: &[String]) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    for raw in blocked_hosts {
+        let Some(norm) = normalize_custom_host(raw) else {
+            continue;
+        };
+        let base = norm.strip_prefix("*.").unwrap_or(norm.as_str());
+        let dot_base = format!(".{}", base);
+        if h == base || (h.len() > dot_base.len() && h.ends_with(&dot_base)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true for AI prompt submission POST endpoints while skipping static/auth/telemetry noise.
 pub fn is_prompt_endpoint(host: &str, method: &str, path: &str) -> bool {
     if !method.eq_ignore_ascii_case("POST") {

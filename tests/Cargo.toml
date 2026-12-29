@@ -37,6 +37,7 @@ chrono.workspace = true
 regex.workspace = true
 aho-corasick.workspace = true
 dashmap.workspace = true
+arc-swap.workspace = true
 url = "2.5"
 http-body-util.workspace = true
 tower.workspace = true

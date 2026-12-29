@@ -4,7 +4,10 @@ pub mod search_handlers;
 pub mod telemetry;
 
 pub use llm_gateway::*;
-pub use management::{verify_audit_database, ManagementContext, PresetSwitchFn};
+pub use management::{
+    verify_audit_database, ManagedPolicyPayload, ManagedRuntimeState, ManagementContext,
+    PresetSwitchFn,
+};
 pub use search_handlers::*;
 pub use telemetry::*;
 

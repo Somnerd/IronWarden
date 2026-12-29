@@ -4,11 +4,13 @@ use iw_core::{
     GroundingShield, PiiShield, ScrubbingReport, SessionContext, SovereignError, TokenMap,
 };
 use iw_warden::{PresetId, WardenEngine};
+use iw_worker::mitm::{DynamicMitmPolicy, MitmHostPolicy};
 use iw_worker::{
-    create_bridge_router_with_management, BridgeState, GroundingQueue, LocalSessionManager,
-    ManagementContext, WorkerStorage,
+    create_bridge_router_with_management, BridgeState, DynamicRemoteForwarder, GroundingQueue,
+    LocalSessionManager, ManagedPolicyPayload, ManagedRuntimeState, ManagementContext,
+    RemoteAuditForwarder, WorkerStorage,
 };
-use secrecy::{ExposeSecret, SecretVec};
+use secrecy::{ExposeSecret, SecretString, SecretVec};
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::{CStr, CString};
@@ -86,6 +88,8 @@ struct StartShieldConfig {
     mitm_port: Option<u16>,
     #[serde(default)]
     custom_ai_hosts: Vec<String>,
+    #[serde(default)]
+    managed_policy: Option<ManagedPolicyPayload>,
 }
 
 fn default_true() -> bool {
@@ -109,6 +113,9 @@ struct RunningShield {
     mitm_port: Option<u16>,
     pac_url: Option<String>,
     ca_cert_path: Option<String>,
+    mitm_policy: DynamicMitmPolicy,
+    remote_forwarder: Arc<DynamicRemoteForwarder>,
+    base_custom_ai_hosts: Vec<String>,
     audit_db_path: String,
     ai_enabled: bool,
 }
@@ -116,9 +123,13 @@ struct RunningShield {
 #[derive(Clone)]
 struct ShieldCallHandle {
     runtime_handle: tokio::runtime::Handle,
+    dynamic_shield: Arc<DynamicPresetShield>,
     bridge_state: Arc<BridgeState>,
     mgmt: Arc<ManagementContext>,
     pepper: Arc<SecretVec<u8>>,
+    mitm_policy: DynamicMitmPolicy,
+    remote_forwarder: Arc<DynamicRemoteForwarder>,
+    base_custom_ai_hosts: Vec<String>,
     local_token: String,
     listen_addr: String,
     port: u16,
@@ -139,9 +150,13 @@ fn active_handle() -> Option<ShieldCallHandle> {
     let guard = shield_slot().lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map(|r| ShieldCallHandle {
         runtime_handle: r.runtime.handle().clone(),
+        dynamic_shield: r.dynamic_shield.clone(),
         bridge_state: r.bridge_state.clone(),
         mgmt: r.mgmt.clone(),
         pepper: r.pepper.clone(),
+        mitm_policy: r.mitm_policy.clone(),
+        remote_forwarder: r.remote_forwarder.clone(),
+        base_custom_ai_hosts: r.base_custom_ai_hosts.clone(),
         local_token: r.local_token.clone(),
         listen_addr: r.listen_addr.clone(),
         port: r.port,
@@ -203,6 +218,188 @@ fn current_preset(mgmt: &ManagementContext) -> PresetId {
         .read()
         .map(|g| *g)
         .unwrap_or(PresetId::FullSovereign)
+}
+
+fn current_managed_state(mgmt: &ManagementContext) -> ManagedRuntimeState {
+    mgmt.managed_state
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn merge_unique_hosts(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in base.iter().chain(extra.iter()) {
+        if let Some(norm) = iw_worker::mitm::scrub_formats::normalize_custom_host(raw) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+fn normalize_managed_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "server_gateway" => "server_gateway".to_string(),
+        "hybrid_enforced" => "hybrid_enforced".to_string(),
+        "unmanaged" => "unmanaged".to_string(),
+        _ => "hybrid_enforced".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_managed_policy_inner(
+    dynamic_shield: &DynamicPresetShield,
+    mgmt: &ManagementContext,
+    pepper: &SecretVec<u8>,
+    mitm_policy: &DynamicMitmPolicy,
+    remote_forwarder: &DynamicRemoteForwarder,
+    base_custom_ai_hosts: &[String],
+    ai_enabled: bool,
+    policy: ManagedPolicyPayload,
+) -> Result<serde_json::Value, String> {
+    if !policy.enabled {
+        return clear_managed_policy_inner(
+            dynamic_shield,
+            mgmt,
+            pepper,
+            mitm_policy,
+            remote_forwarder,
+            base_custom_ai_hosts,
+            ai_enabled,
+        );
+    }
+
+    let locked_preset_id = match policy
+        .locked_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            Some(PresetId::from_id(raw).ok_or_else(|| format!("Unknown locked_preset '{}'", raw))?)
+        }
+        None => None,
+    };
+
+    let target_preset = locked_preset_id.unwrap_or_else(|| current_preset(mgmt));
+    let extra_yaml = policy
+        .extra_rules_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let new_engine = target_preset
+        .compile_engine_with_extra_yaml(pepper, ai_enabled, extra_yaml.as_deref())
+        .map_err(|e| format!("Failed to compile managed policy engine: {}", e))?;
+    dynamic_shield.engine.store(Arc::new(new_engine));
+    if let Ok(mut guard) = mgmt.active_preset.write() {
+        *guard = target_preset;
+    }
+
+    let merged_custom = merge_unique_hosts(base_custom_ai_hosts, &policy.custom_ai_hosts);
+    let normalized_blocked = merge_unique_hosts(&[], &policy.blocked_ai_hosts);
+    mitm_policy.store(Arc::new(MitmHostPolicy {
+        custom_ai_hosts: merged_custom.clone(),
+        blocked_ai_hosts: normalized_blocked.clone(),
+    }));
+
+    let endpoint = policy
+        .remote_audit_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let token = policy
+        .remote_audit_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let remote_audit_active = match (endpoint, token) {
+        (Some(ep), Some(tok)) => {
+            remote_forwarder.set(ep.to_string(), SecretString::new(tok.to_string()));
+            true
+        }
+        _ => {
+            remote_forwarder.clear();
+            false
+        }
+    };
+
+    let mode = normalize_managed_mode(&policy.mode);
+    let locked_preset_str = locked_preset_id.map(|p| p.as_str().to_string());
+    let org_id = policy.org_id.filter(|s| !s.trim().is_empty());
+    let org_name = policy.org_name.filter(|s| !s.trim().is_empty());
+    let gateway_url = policy.gateway_url.filter(|s| !s.trim().is_empty());
+
+    if let Ok(mut guard) = mgmt.managed_state.write() {
+        *guard = ManagedRuntimeState {
+            managed: true,
+            org_id: org_id.clone(),
+            org_name: org_name.clone(),
+            policy_version: policy.policy_version,
+            mode: mode.clone(),
+            locked_preset: locked_preset_str.clone(),
+            extra_rules_yaml: extra_yaml,
+            custom_ai_hosts: merged_custom.clone(),
+            blocked_ai_hosts: normalized_blocked.clone(),
+            gateway_url: gateway_url.clone(),
+            remote_audit_active,
+        };
+    }
+
+    Ok(json!({
+        "ok": true,
+        "managed": true,
+        "managed_org_name": org_name,
+        "managed_policy_version": policy.policy_version,
+        "managed_mode": mode,
+        "locked_preset": locked_preset_str,
+        "preset": target_preset.as_str(),
+        "custom_ai_hosts": merged_custom,
+        "blocked_ai_hosts": normalized_blocked,
+        "remote_audit_active": remote_audit_active,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_managed_policy_inner(
+    dynamic_shield: &DynamicPresetShield,
+    mgmt: &ManagementContext,
+    pepper: &SecretVec<u8>,
+    mitm_policy: &DynamicMitmPolicy,
+    remote_forwarder: &DynamicRemoteForwarder,
+    base_custom_ai_hosts: &[String],
+    ai_enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let preset = current_preset(mgmt);
+    let new_engine = preset
+        .compile_engine(pepper, ai_enabled)
+        .map_err(|e| format!("Failed to recompile unmanaged preset engine: {}", e))?;
+    dynamic_shield.engine.store(Arc::new(new_engine));
+
+    mitm_policy.store(Arc::new(MitmHostPolicy::new(
+        base_custom_ai_hosts.to_vec(),
+        Vec::new(),
+    )));
+    remote_forwarder.clear();
+
+    if let Ok(mut guard) = mgmt.managed_state.write() {
+        *guard = ManagedRuntimeState::default();
+    }
+
+    Ok(json!({
+        "ok": true,
+        "managed": false,
+        "managed_org_name": null,
+        "managed_policy_version": null,
+        "managed_mode": "unmanaged",
+        "locked_preset": null,
+        "preset": preset.as_str(),
+        "blocked_ai_hosts": [],
+        "remote_audit_active": false,
+    }))
 }
 
 pub fn version_json() -> String {
@@ -296,7 +493,14 @@ pub fn start_shield_json(config_json: &str) -> String {
     let fallback_ephemeral = cfg.fallback_ephemeral_port;
     let enable_mitm_proxy = cfg.enable_mitm_proxy;
     let mitm_bind_port = cfg.mitm_port.unwrap_or(8081);
-    let custom_ai_hosts = cfg.custom_ai_hosts.clone();
+    let base_custom_ai_hosts = cfg.custom_ai_hosts.clone();
+    let initial_managed_policy = cfg.managed_policy.clone();
+    let mitm_policy: DynamicMitmPolicy = Arc::new(ArcSwap::from_pointee(MitmHostPolicy::new(
+        base_custom_ai_hosts.clone(),
+        Vec::new(),
+    )));
+    let remote_forwarder = Arc::new(DynamicRemoteForwarder::new());
+    let forwarder_trait: Arc<dyn RemoteAuditForwarder> = remote_forwarder.clone();
     let certs_dir = data_dir.join("certs");
     let verifier_blob = SecretVec::new(encode_local_bearer_verifier(&local_token));
 
@@ -321,7 +525,7 @@ pub fn start_shield_json(config_json: &str) -> String {
                 Arc::clone(&pepper),
                 pool,
                 Some((*queue).clone()),
-                None,
+                Some(forwarder_trait),
             )
             .await?,
         );
@@ -341,18 +545,50 @@ pub fn start_shield_json(config_json: &str) -> String {
 
         let switch_shield = dynamic_shield.clone();
         let switch_pepper = Arc::clone(&pepper);
-        let preset_switcher: iw_worker::PresetSwitchFn = Arc::new(move |new_preset: PresetId| {
-            let new_engine = new_preset.compile_engine(&switch_pepper, ai_enabled)?;
-            switch_shield.engine.store(Arc::new(new_engine));
-            Ok(())
+        let audit_db_for_mgmt = audit_db_path.clone();
+        let pepper_for_mgmt = Arc::clone(&pepper);
+        let mgmt = Arc::new_cyclic(|weak_mgmt: &std::sync::Weak<ManagementContext>| {
+            let switch_mgmt = weak_mgmt.clone();
+            let preset_switcher: iw_worker::PresetSwitchFn =
+                Arc::new(move |new_preset: PresetId| {
+                    let extra_yaml = switch_mgmt.upgrade().and_then(|m| {
+                        m.managed_state
+                            .read()
+                            .ok()
+                            .and_then(|g| g.extra_rules_yaml.clone())
+                    });
+                    let new_engine = new_preset.compile_engine_with_extra_yaml(
+                        &switch_pepper,
+                        ai_enabled,
+                        extra_yaml.as_deref(),
+                    )?;
+                    switch_shield.engine.store(Arc::new(new_engine));
+                    Ok(())
+                });
+            ManagementContext {
+                active_preset: std::sync::RwLock::new(preset),
+                preset_switcher: Some(preset_switcher),
+                audit_db_path: Some(audit_db_for_mgmt),
+                pepper: Some(pepper_for_mgmt),
+                managed_state: std::sync::RwLock::new(ManagedRuntimeState::default()),
+            }
         });
 
-        let mgmt = Arc::new(ManagementContext {
-            active_preset: std::sync::RwLock::new(preset),
-            preset_switcher: Some(preset_switcher),
-            audit_db_path: Some(audit_db_path.clone()),
-            pepper: Some(Arc::clone(&pepper)),
-        });
+        if let Some(mp) = initial_managed_policy {
+            if mp.enabled {
+                apply_managed_policy_inner(
+                    &dynamic_shield,
+                    &mgmt,
+                    &pepper,
+                    &mitm_policy,
+                    &remote_forwarder,
+                    &base_custom_ai_hosts,
+                    ai_enabled,
+                    mp,
+                )
+                .map_err(SovereignError::ConfigError)?;
+            }
+        }
 
         let primary_addr = format!("127.0.0.1:{}", bind_port);
         let listener = match tokio::net::TcpListener::bind(&primary_addr).await {
@@ -398,12 +634,12 @@ pub fn start_shield_json(config_json: &str) -> String {
 
         let mitm_handle = if enable_mitm_proxy {
             Some(
-                iw_worker::mitm::spawn_selective_mitm_proxy_with_custom_hosts(
+                iw_worker::mitm::spawn_selective_mitm_proxy_with_policy(
                     bridge_state.clone(),
                     &certs_dir,
                     mitm_bind_port,
                     fallback_ephemeral,
-                    custom_ai_hosts,
+                    mitm_policy.clone(),
                 )
                 .await?,
             )
@@ -441,6 +677,8 @@ pub fn start_shield_json(config_json: &str) -> String {
             let ca_cert_path = mitm_handle
                 .as_ref()
                 .map(|h| h.ca_cert_path.to_string_lossy().into_owned());
+            let active_preset = current_preset(&mgmt);
+            let managed = current_managed_state(&mgmt);
             *slot = Some(RunningShield {
                 runtime,
                 shutdown_tx: Some(shutdown_tx),
@@ -458,6 +696,9 @@ pub fn start_shield_json(config_json: &str) -> String {
                 mitm_port,
                 pac_url: pac_url.clone(),
                 ca_cert_path: ca_cert_path.clone(),
+                mitm_policy,
+                remote_forwarder,
+                base_custom_ai_hosts,
                 audit_db_path: audit_db_path.clone(),
                 ai_enabled,
             });
@@ -471,10 +712,17 @@ pub fn start_shield_json(config_json: &str) -> String {
                 "mitm_port": mitm_port,
                 "pac_url": pac_url,
                 "ca_cert_path": ca_cert_path,
-                "preset": preset.as_str(),
+                "preset": active_preset.as_str(),
                 "pepper_hex": pepper_hex,
                 "local_token": local_token,
                 "audit_db_path": audit_db_path,
+                "managed": managed.managed,
+                "managed_org_name": managed.org_name,
+                "managed_policy_version": managed.policy_version,
+                "managed_mode": managed.mode,
+                "locked_preset": managed.locked_preset,
+                "blocked_ai_hosts": managed.blocked_ai_hosts,
+                "remote_audit_active": managed.remote_audit_active,
             })
             .to_string()
         }
@@ -533,10 +781,18 @@ pub fn shield_status_json() -> String {
             "running": false,
             "version": env!("CARGO_PKG_VERSION"),
             "ocr_capabilities": iw_worker::ocr_capabilities(),
+            "managed": false,
+            "managed_org_name": null,
+            "managed_policy_version": null,
+            "managed_mode": "unmanaged",
+            "locked_preset": null,
+            "blocked_ai_hosts": [],
+            "remote_audit_active": false,
         })
         .to_string();
     };
 
+    let managed = current_managed_state(&handle.mgmt);
     json!({
         "ok": true,
         "running": true,
@@ -557,6 +813,13 @@ pub fn shield_status_json() -> String {
         "audit_db_path": handle.audit_db_path,
         "ai_enabled": handle.ai_enabled,
         "local_token": handle.local_token,
+        "managed": managed.managed,
+        "managed_org_name": managed.org_name,
+        "managed_policy_version": managed.policy_version,
+        "managed_mode": managed.mode,
+        "locked_preset": managed.locked_preset,
+        "blocked_ai_hosts": managed.blocked_ai_hosts,
+        "remote_audit_active": managed.remote_audit_active,
     })
     .to_string()
 }
@@ -687,6 +950,16 @@ pub fn set_preset_json(preset_id: &str) -> String {
         return error_json(format!("Unknown preset '{}'", preset_id));
     };
 
+    if let Ok(managed) = handle.mgmt.managed_state.read() {
+        if managed.managed {
+            if let Some(ref locked) = managed.locked_preset {
+                if locked != preset.as_str() {
+                    return error_json("Preset is locked by organization policy");
+                }
+            }
+        }
+    }
+
     if let Some(ref switcher) = handle.mgmt.preset_switcher {
         if let Err(e) = switcher(preset) {
             return error_json(e.to_string());
@@ -702,6 +975,60 @@ pub fn set_preset_json(preset_id: &str) -> String {
         "name": preset.display_name(),
     })
     .to_string()
+}
+
+pub fn apply_managed_policy_json(policy_json: &str) -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    let policy: ManagedPolicyPayload = match serde_json::from_str(policy_json) {
+        Ok(p) => p,
+        Err(e) => return error_json(format!("Invalid policy_json: {}", e)),
+    };
+
+    match apply_managed_policy_inner(
+        &handle.dynamic_shield,
+        &handle.mgmt,
+        &handle.pepper,
+        &handle.mitm_policy,
+        &handle.remote_forwarder,
+        &handle.base_custom_ai_hosts,
+        handle.ai_enabled,
+        policy,
+    ) {
+        Ok(v) => v.to_string(),
+        Err(e) => error_json(e),
+    }
+}
+
+pub fn clear_managed_policy_json() -> String {
+    let Some(handle) = active_handle() else {
+        return json!({
+            "ok": false,
+            "running": false,
+            "error": "Shield is paused",
+        })
+        .to_string();
+    };
+
+    match clear_managed_policy_inner(
+        &handle.dynamic_shield,
+        &handle.mgmt,
+        &handle.pepper,
+        &handle.mitm_policy,
+        &handle.remote_forwarder,
+        &handle.base_custom_ai_hosts,
+        handle.ai_enabled,
+    ) {
+        Ok(v) => v.to_string(),
+        Err(e) => error_json(e),
+    }
 }
 
 pub fn verify_audit_json() -> String {
@@ -825,6 +1152,19 @@ pub extern "C" fn iw_set_preset(preset_id: *const c_char) -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn iw_verify_audit() -> *mut c_char {
     safe_ffi_call(verify_audit_json)
+}
+
+#[no_mangle]
+pub extern "C" fn iw_apply_managed_policy(policy_json: *const c_char) -> *mut c_char {
+    safe_ffi_call(|| match read_c_str(policy_json) {
+        Ok(s) => apply_managed_policy_json(s),
+        Err(e) => error_json(e),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn iw_clear_managed_policy() -> *mut c_char {
+    safe_ffi_call(clear_managed_policy_json)
 }
 
 /// Frees a string previously returned by any `iw_*` C-ABI function.

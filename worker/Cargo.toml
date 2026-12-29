@@ -50,6 +50,7 @@ flate2.workspace = true
 httparse.workspace = true
 url.workspace = true
 base64.workspace = true
+arc-swap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

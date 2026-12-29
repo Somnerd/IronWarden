@@ -15,10 +15,10 @@ pub mod sqlite_pool;
 pub mod sse_proxy;
 pub mod storage;
 
-pub use audit::AsyncAuditor;
+pub use audit::{AsyncAuditor, DynamicRemoteForwarder, HttpAuditForwarder, RemoteAuditForwarder};
 pub use bridge::{
-    create_bridge_router, create_bridge_router_with_management, BridgeState, ManagementContext,
-    PresetSwitchFn,
+    create_bridge_router, create_bridge_router_with_management, BridgeState, ManagedPolicyPayload,
+    ManagedRuntimeState, ManagementContext, PresetSwitchFn,
 };
 pub use grounding::{GroundingQueue, LocalSessionManager, SESSION_IDLE_TIMEOUT};
 pub use librarian::LocalLibrarian;

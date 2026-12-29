@@ -16,6 +16,8 @@ char *iw_scrub_text(const char *text, const char *session_id);
 char *iw_restore_text(const char *text, const char *session_id);
 char *iw_set_preset(const char *preset_id);
 char *iw_verify_audit(void);
+char *iw_apply_managed_policy(const char *policy_json);
+char *iw_clear_managed_policy(void);
 void iw_free_string(char *ptr);
 
 #ifdef __cplusplus

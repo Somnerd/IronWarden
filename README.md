@@ -28,6 +28,20 @@ Point any **OpenAI**, **Anthropic**, or **Ollama/vLLM** SDK client at IronWarden
 
 ---
 
+## 🧩 Three-Repository Architecture (v1.4.0)
+
+Starting with **v1.4.0**, IronWarden is organized into three cleanly decoupled repositories:
+
+| Repository | Visibility | License | Purpose |
+| :--- | :---: | :---: | :--- |
+| **`Somnerd/IronWarden`** *(this repo)* | Public | MIT | **Core Engine** — Rust PII firewall, streaming SSE proxy, selective AI MITM proxy, cryptographic HMAC-SHA256 audit vault, MCP server, and C-ABI (`iw_ffi`). |
+| **`Somnerd/IronWarden-App`** | Public | MIT | **Client Layer** — Cross-platform Desktop/Mobile privacy shield (Windows, macOS, Linux, Android) and browser extension pinned to Core via `.core-version`. |
+| **`Somnerd/IronWarden-Enterprise`** | Private | Commercial | **Managed Fleet Control Plane** — Centralized policy enforcement, preset locking, shadow-AI domain blocking, seat licensing, fleet admin console, and encrypted audit sink. |
+
+Standalone Community users get the full on-device Core Engine and Client App at zero cost with no server required. Organizations opting into managed governance connect clients to `IronWarden-Enterprise` via the `iw_apply_managed_policy` / `iw_clear_managed_policy` C-ABI hooks.
+
+---
+
 ## 🏗️ Architecture
 
 ```

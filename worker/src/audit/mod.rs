@@ -191,7 +191,8 @@ impl AsyncAuditor {
                                     };
 
                                     let mut write_success = false;
-                                    let has_forwarder = remote_forwarder.is_some();
+                                    let has_forwarder =
+                                        remote_forwarder.as_ref().is_some_and(|f| f.is_active());
                                     let map_err = |e: rusqlite::Error| {
                                         if matches!(e, rusqlite::Error::SqliteFailure(ref err, _) if err.code == ErrorCode::DatabaseBusy)
                                         {
@@ -256,7 +257,7 @@ impl AsyncAuditor {
                                         }
                                     }
 
-                                    if write_success {
+                                    if write_success && has_forwarder {
                                         if let Some(ref forwarder) = remote_forwarder {
                                             let forward_forwarder = forwarder.clone();
                                             let forward_ciphertext = ciphertext.to_vec();

@@ -33,12 +33,81 @@ const ADMIN_POLICY: AuthPolicy<'static> = AuthPolicy {
 /// Callback allowing the Management API to hot-swap the active `WardenEngine` preset.
 pub type PresetSwitchFn = Arc<dyn Fn(PresetId) -> Result<(), SovereignError> + Send + Sync>;
 
+/// Managed enterprise policy payload accepted by `StartShieldConfig.managed_policy`
+/// and `iw_apply_managed_policy(policy_json)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManagedPolicyPayload {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub org_name: Option<String>,
+    #[serde(default)]
+    pub policy_version: Option<u64>,
+    #[serde(default = "default_unmanaged_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub locked_preset: Option<String>,
+    #[serde(default)]
+    pub extra_rules_yaml: Option<String>,
+    #[serde(default)]
+    pub custom_ai_hosts: Vec<String>,
+    #[serde(default)]
+    pub blocked_ai_hosts: Vec<String>,
+    #[serde(default)]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub remote_audit_endpoint: Option<String>,
+    #[serde(default)]
+    pub remote_audit_token: Option<String>,
+}
+
+fn default_unmanaged_mode() -> String {
+    "unmanaged".to_string()
+}
+
+/// Active managed enterprise runtime state tracked in `ManagementContext`.
+#[derive(Debug, Clone)]
+pub struct ManagedRuntimeState {
+    pub managed: bool,
+    pub org_id: Option<String>,
+    pub org_name: Option<String>,
+    pub policy_version: Option<u64>,
+    pub mode: String,
+    pub locked_preset: Option<String>,
+    pub extra_rules_yaml: Option<String>,
+    pub custom_ai_hosts: Vec<String>,
+    pub blocked_ai_hosts: Vec<String>,
+    pub gateway_url: Option<String>,
+    pub remote_audit_active: bool,
+}
+
+impl Default for ManagedRuntimeState {
+    fn default() -> Self {
+        Self {
+            managed: false,
+            org_id: None,
+            org_name: None,
+            policy_version: None,
+            mode: default_unmanaged_mode(),
+            locked_preset: None,
+            extra_rules_yaml: None,
+            custom_ai_hosts: Vec::new(),
+            blocked_ai_hosts: Vec::new(),
+            gateway_url: None,
+            remote_audit_active: false,
+        }
+    }
+}
+
 /// Optional management configuration attached to the loopback `/api/v1/*` routes.
 pub struct ManagementContext {
     pub active_preset: RwLock<PresetId>,
     pub preset_switcher: Option<PresetSwitchFn>,
     pub audit_db_path: Option<String>,
     pub pepper: Option<Arc<SecretVec<u8>>>,
+    pub managed_state: RwLock<ManagedRuntimeState>,
 }
 
 impl Default for ManagementContext {
@@ -48,6 +117,7 @@ impl Default for ManagementContext {
             preset_switcher: None,
             audit_db_path: None,
             pepper: None,
+            managed_state: RwLock::new(ManagedRuntimeState::default()),
         }
     }
 }
@@ -76,6 +146,13 @@ pub struct StatusResponse {
     pub injections_blocked: u64,
     pub ocr_capabilities: crate::OcrCapabilities,
     pub disk_space: Option<DiskSpaceDto>,
+    pub managed: bool,
+    pub managed_org_name: Option<String>,
+    pub managed_policy_version: Option<u64>,
+    pub managed_mode: String,
+    pub locked_preset: Option<String>,
+    pub blocked_ai_hosts: Vec<String>,
+    pub remote_audit_active: bool,
 }
 
 #[derive(Deserialize)]
@@ -230,6 +307,13 @@ async fn handle_status(
             available_bytes: s.available_bytes,
         });
 
+    let managed = ctx
+        .mgmt
+        .managed_state
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     Ok(Json(StatusResponse {
         status: if storage_ok { "HEALTHY" } else { "DEGRADED" },
         version: env!("CARGO_PKG_VERSION"),
@@ -249,6 +333,13 @@ async fn handle_status(
             .load(Ordering::Relaxed),
         ocr_capabilities: crate::ocr_capabilities(),
         disk_space,
+        managed: managed.managed,
+        managed_org_name: managed.org_name,
+        managed_policy_version: managed.policy_version,
+        managed_mode: managed.mode,
+        locked_preset: managed.locked_preset,
+        blocked_ai_hosts: managed.blocked_ai_hosts,
+        remote_audit_active: managed.remote_audit_active,
     }))
 }
 
@@ -422,6 +513,19 @@ async fn handle_select_preset(
             format!("Unknown preset '{}'", req.preset),
         )
     })?;
+
+    if let Ok(managed) = ctx.mgmt.managed_state.read() {
+        if managed.managed {
+            if let Some(ref locked) = managed.locked_preset {
+                if locked != preset.as_str() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Preset is locked by organization policy".to_string(),
+                    ));
+                }
+            }
+        }
+    }
 
     if let Some(ref switcher) = ctx.mgmt.preset_switcher {
         switcher(preset).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
