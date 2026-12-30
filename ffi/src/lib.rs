@@ -912,19 +912,31 @@ pub fn restore_text_json(text: &str, session_id: &str) -> String {
         session_id.trim().to_string()
     };
 
-    let res = handle.runtime_handle.block_on(async {
-        let session = handle
-            .bridge_state
-            .session_manager
-            .get_session(&owner)
-            .await?;
-        let token_map: TokenMap = session
+    // Synchronous hot-cache fast path avoids Tokio block_on when session is resident.
+    let res = if let Some(session_ref) = handle.bridge_state.session_manager.sessions.get(&owner) {
+        session_ref.touch();
+        let token_map: TokenMap = session_ref
             .token_to_pii
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
+        drop(session_ref);
         handle.bridge_state.shield.restore_prompt(text, &token_map)
-    });
+    } else {
+        handle.runtime_handle.block_on(async {
+            let session = handle
+                .bridge_state
+                .session_manager
+                .get_session(&owner)
+                .await?;
+            let token_map: TokenMap = session
+                .token_to_pii
+                .iter()
+                .map(|entry| (entry.key().clone(), entry.value().clone()))
+                .collect();
+            handle.bridge_state.shield.restore_prompt(text, &token_map)
+        })
+    };
 
     match res {
         Ok(restored_text) => json!({
@@ -1176,5 +1188,127 @@ pub extern "C" fn iw_clear_managed_policy() -> *mut c_char {
 pub unsafe extern "C" fn iw_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         let _ = CString::from_raw(ptr);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    fn call_c_str(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        unsafe {
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            iw_free_string(ptr);
+            s
+        }
+    }
+
+    #[test]
+    fn hot_cache_restore_and_cache_busted_pac_work_end_to_end() {
+        let unique = format!(
+            "ironwarden_ffi_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let data_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&data_dir).expect("create temp data_dir");
+
+        let cfg = json!({
+            "data_dir": data_dir.to_string_lossy(),
+            "bind_port": 0,
+            "enable_mitm_proxy": true,
+            "mitm_port": 0,
+            "ai_enabled": false,
+        })
+        .to_string();
+
+        let start_out: serde_json::Value =
+            serde_json::from_str(&start_shield_json(&cfg)).expect("start json");
+        assert_eq!(start_out["ok"], true, "start failed: {}", start_out);
+
+        let mitm_port = start_out["mitm_port"].as_u64().expect("mitm_port") as u16;
+        let session_id = "hot_cache_test_session";
+        let original = "Please email alice.smith@example.com about invoice 42.";
+
+        let c_text = CString::new(original).expect("c_text");
+        let c_session = CString::new(session_id).expect("c_session");
+        let scrub_raw = call_c_str(iw_scrub_text(c_text.as_ptr(), c_session.as_ptr()));
+        let scrub_out: serde_json::Value = serde_json::from_str(&scrub_raw).expect("scrub json");
+        assert_eq!(scrub_out["ok"], true, "scrub failed: {}", scrub_out);
+        let sanitized = scrub_out["sanitized_text"]
+            .as_str()
+            .expect("sanitized_text");
+        assert!(
+            !sanitized.contains("alice.smith@example.com"),
+            "email should be redacted: {}",
+            sanitized
+        );
+
+        // Ensure the session is resident in DashMap so restore hits the sync fast path.
+        {
+            let handle = active_handle().expect("active handle");
+            assert!(handle
+                .bridge_state
+                .session_manager
+                .sessions
+                .contains_key(session_id));
+        }
+
+        let c_sanitized = CString::new(sanitized).expect("c_sanitized");
+        let restore_raw = call_c_str(iw_restore_text(c_sanitized.as_ptr(), c_session.as_ptr()));
+        let restore_out: serde_json::Value =
+            serde_json::from_str(&restore_raw).expect("restore json");
+        assert_eq!(restore_out["ok"], true, "restore failed: {}", restore_out);
+        assert_eq!(
+            restore_out["restored_text"]
+                .as_str()
+                .expect("restored_text"),
+            original
+        );
+
+        // Verify live loopback MITM server serves cache-busted /proxy.pac and /ca.crt.
+        for (req_path, must_contain) in [
+            ("/proxy.pac?v=1767090000", "FindProxyForURL"),
+            ("/ca.crt?v=1", "BEGIN CERTIFICATE"),
+        ] {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", mitm_port)).expect("connect loopback mitm");
+            let req = format!(
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                req_path, mitm_port
+            );
+            stream.write_all(req.as_bytes()).expect("write request");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read response");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "unexpected status for {}: {}",
+                req_path,
+                resp
+            );
+            assert!(
+                resp.contains(must_contain),
+                "missing '{}' in response for {}: {}",
+                must_contain,
+                req_path,
+                resp
+            );
+            if req_path.starts_with("/proxy.pac") {
+                assert!(resp.contains("Cache-Control: no-store, no-cache, must-revalidate\r\n"));
+                assert!(resp.contains("Pragma: no-cache\r\n"));
+                assert!(resp.contains("Expires: 0\r\n"));
+            }
+        }
+
+        let stop_out: serde_json::Value =
+            serde_json::from_str(&stop_shield_json()).expect("stop json");
+        assert_eq!(stop_out["ok"], true, "stop failed: {}", stop_out);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

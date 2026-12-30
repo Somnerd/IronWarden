@@ -382,27 +382,7 @@ async fn handle_client(
     let path = req.path.unwrap_or("");
 
     // 1. PAC file & local Root CA download endpoints on loopback
-    if method.eq_ignore_ascii_case("GET") && path == "/proxy.pac" {
-        let active_policy = policy.load();
-        let pac = render_pac_script_with_policy(bound_port, &active_policy);
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            pac.len(),
-            pac
-        );
-        let mut s = reader.into_inner();
-        s.write_all(resp.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    if method.eq_ignore_ascii_case("GET") && path == "/ca.crt" {
-        let pem = ca.ca_cert_pem();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=\"ironwarden-local-ca.crt\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            pem.len(),
-            pem
-        );
+    if let Some(resp) = build_local_http_response(method, path, bound_port, &ca, &policy) {
         let mut s = reader.into_inner();
         s.write_all(resp.as_bytes())
             .await
@@ -1114,4 +1094,72 @@ fn header_content_length(headers: &[(String, String)]) -> usize {
     header_value(headers, "content-length")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0)
+}
+fn build_local_http_response(
+    method: &str,
+    path: &str,
+    bound_port: u16,
+    ca: &LocalCaAuthority,
+    policy: &DynamicMitmPolicy,
+) -> Option<String> {
+    if !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    let route_path = path.split('?').next().unwrap_or(path);
+    if route_path == "/proxy.pac" {
+        let active_policy = policy.load();
+        let pac = render_pac_script_with_policy(bound_port, &active_policy);
+        return Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nExpires: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            pac.len(),
+            pac
+        ));
+    }
+    if route_path == "/ca.crt" {
+        let pem = ca.ca_cert_pem();
+        return Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=\"ironwarden-local-ca.crt\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            pem.len(),
+            pem
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pac_and_ca_endpoints_accept_cache_busted_queries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca = LocalCaAuthority::load_or_create(dir.path()).expect("local ca");
+        let policy: DynamicMitmPolicy = Arc::new(ArcSwap::from_pointee(MitmHostPolicy::default()));
+
+        let pac_resp =
+            build_local_http_response("GET", "/proxy.pac?v=1767090000", 8899, &ca, &policy)
+                .expect("cache-busted /proxy.pac must match");
+        assert!(pac_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(pac_resp.contains("Cache-Control: no-store, no-cache, must-revalidate\r\n"));
+        assert!(pac_resp.contains("Pragma: no-cache\r\n"));
+        assert!(pac_resp.contains("Expires: 0\r\n"));
+        assert!(pac_resp.contains("FindProxyForURL"));
+        assert!(pac_resp.contains("PROXY 127.0.0.1:8899"));
+
+        let pac_plain = build_local_http_response("GET", "/proxy.pac", 8899, &ca, &policy)
+            .expect("plain /proxy.pac must match");
+        assert!(pac_plain.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(pac_plain.contains("no-store"));
+
+        let ca_resp = build_local_http_response("GET", "/ca.crt?v=1", 8899, &ca, &policy)
+            .expect("cache-busted /ca.crt must match");
+        assert!(ca_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ca_resp.contains("BEGIN CERTIFICATE"));
+
+        assert!(build_local_http_response("GET", "/proxy.pac.bak", 8899, &ca, &policy).is_none());
+        assert!(
+            build_local_http_response("POST", "/proxy.pac?v=1767090000", 8899, &ca, &policy)
+                .is_none()
+        );
+    }
 }
