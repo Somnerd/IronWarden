@@ -26,8 +26,10 @@ zeroize.workspace = true
 rand.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 flume.workspace = true
-libc.workspace = true
 ort-sys = { version = "2.0.0-rc.12", features = ["disable-linking"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

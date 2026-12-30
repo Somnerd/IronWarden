@@ -67,7 +67,7 @@ fn prune_conversational_candidate(
         .split(|c: char| c.is_whitespace() || c == '-')
         .filter(|s| !s.is_empty())
         .collect();
-    if words.is_empty() || words.len() > 3 {
+    if words.is_empty() || words.len() > 4 {
         return None;
     }
 
@@ -92,9 +92,21 @@ fn prune_conversational_candidate(
     let w3 = words[2];
     let w3_lower = w3.to_lowercase();
     if is_trailing_non_name(w3, &w3_lower, false, true) {
-        Some((start + w1.len() + 1 + w2.len(), format!("{} {}", w1, w2)))
+        return Some((start + w1.len() + 1 + w2.len(), format!("{} {}", w1, w2)));
+    }
+    if words.len() == 3 {
+        return Some((orig_end, format!("{} {} {}", w1, w2, w3)));
+    }
+
+    let w4 = words[3];
+    let w4_lower = w4.to_lowercase();
+    if is_trailing_non_name(w4, &w4_lower, false, true) {
+        Some((
+            start + w1.len() + 1 + w2.len() + 1 + w3.len(),
+            format!("{} {} {}", w1, w2, w3),
+        ))
     } else {
-        Some((orig_end, format!("{} {} {}", w1, w2, w3)))
+        Some((orig_end, format!("{} {} {} {}", w1, w2, w3, w4)))
     }
 }
 

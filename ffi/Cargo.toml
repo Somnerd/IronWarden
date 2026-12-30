@@ -1,0 +1,23 @@
+[package]
+name = "iw_ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ironwarden_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+iw_core = { workspace = true }
+iw-warden = { workspace = true }
+iw_worker = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+axum.workspace = true
+arc-swap.workspace = true
+secrecy.workspace = true
+zeroize.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true

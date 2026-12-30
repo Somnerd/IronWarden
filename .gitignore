@@ -26,6 +26,8 @@ Thumbs.db
 # Database and Test Cache Data
 /data/
 **/data/
+!clients/flutter/lib/data/
+!clients/flutter/lib/data/**
 
 # SQLite Temporary Files
 *.db

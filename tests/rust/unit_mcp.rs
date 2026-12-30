@@ -108,7 +108,10 @@ async fn test_malformed_json_rpc() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -140,7 +143,10 @@ async fn test_missing_prompt_parameter() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -179,7 +185,10 @@ async fn test_semaphore_concurrency_limit() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -252,7 +261,10 @@ async fn test_identity_spoofing_blocked() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -316,7 +328,10 @@ async fn test_identity_prefix_allowed() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -355,7 +370,10 @@ async fn test_kill_switch_requires_host_user() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -397,7 +415,10 @@ async fn test_kill_switch_executes_for_host_user() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -442,7 +463,10 @@ async fn test_configurable_mcp_semaphore_permits() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -485,7 +509,10 @@ async fn test_mcp_initialize_version_and_orchestrate_model_override() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -553,7 +580,10 @@ async fn test_mcp_get_compliance_report_and_ocr_ingest_docx() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -670,7 +700,10 @@ async fn test_mcp_hmac_auth_rejects_expired_ttl_and_tampered_signature() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(MockRouter);
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();
@@ -850,7 +883,10 @@ async fn test_mcp_orchestrate_blocked_prompt_skips_upstream_router() {
     let storage = Arc::new(MockStorage);
     let router = Arc::new(CountingRouter(router_calls.clone()));
     let sm = LocalSessionManager::new(
-        "file::memory:?cache=shared".into(),
+        format!(
+            "file:iw_mcp_test_{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        ),
         &secrecy::SecretVec::new(vec![0u8; 32]),
     )
     .unwrap();

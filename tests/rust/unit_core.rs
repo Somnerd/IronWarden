@@ -265,6 +265,34 @@ mod fips_tests {
         assert!(FipsValidator::is_fips_enabled());
         assert!(FipsValidator::verify_readiness().is_ok());
     }
+
+    #[test]
+    fn test_pure_rust_demo_keypair_and_fips_verify() {
+        let _lock = fips_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore(vec![(
+            "WARDEN_FIPS_MODE",
+            std::env::var("WARDEN_FIPS_MODE").ok(),
+        )]);
+
+        let (pub_pem, token) = iw_core::crypto::JwtVerifier::generate_ephemeral_demo_keypair(
+            "ironwarden",
+            "ironwarden",
+        )
+        .expect("pure-Rust RSA demo keypair generation must succeed");
+
+        std::env::remove_var("WARDEN_FIPS_MODE");
+        let default_claims =
+            iw_core::crypto::JwtVerifier::verify(&token, &pub_pem, "ironwarden", "ironwarden")
+                .expect("default RS256 verification must succeed");
+        assert_eq!(default_claims.sub, "demo_admin");
+
+        std::env::set_var("WARDEN_FIPS_MODE", "true");
+        let fips_claims =
+            iw_core::crypto::JwtVerifier::verify(&token, &pub_pem, "ironwarden", "ironwarden")
+                .expect("pure-Rust FIPS RS256 verification must succeed");
+        assert_eq!(fips_claims.sub, "demo_admin");
+        assert!(fips_claims.roles.contains(&"admin".to_string()));
+    }
 }
 
 mod traits_tests {
@@ -292,5 +320,17 @@ mod traits_tests {
         );
         assert_eq!(ctx2.semantic_cache.get("alice smith").unwrap().0, "PERSON");
         assert_eq!(ctx2.next_id.load(Ordering::SeqCst), 5);
+    }
+}
+
+mod platform_tests {
+    use std::path::Path;
+
+    #[test]
+    fn test_disk_space_for_current_dir() {
+        let space = iw_core::platform::disk_space_for_path(Path::new("."))
+            .expect("disk_space_for_path should succeed on current directory");
+        assert!(space.total_bytes > 0);
+        assert!(space.available_bytes <= space.total_bytes);
     }
 }

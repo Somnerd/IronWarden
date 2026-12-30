@@ -110,14 +110,11 @@ impl WorkerStorage {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             loop {
                 interval.tick().await;
-                let path_c = std::ffi::CString::new(db_path_clone.clone()).unwrap_or_default();
-                if path_c.as_bytes().is_empty() {
-                    continue;
-                }
-                let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-                if unsafe { libc::statvfs(path_c.as_ptr(), &mut stat) } == 0 {
-                    let total = (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64);
-                    let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+                if let Some(space) =
+                    iw_core::platform::disk_space_for_path(std::path::Path::new(&db_path_clone))
+                {
+                    let total = space.total_bytes;
+                    let avail = space.available_bytes;
                     if total > 0 {
                         let percent_avail = (avail as f64 / total as f64) * 100.0;
                         if percent_avail < 10.0 {

@@ -381,7 +381,7 @@ def test_zero_config_demo_mode_boot_and_ephemeral_token(warden_bin, tmp_path):
         assert r_health.status_code == 200
         health_json = r_health.json()
         assert health_json["status"] == "HEALTHY"
-        assert "1.3." in health_json["version"]
+        assert "1.4." in health_json["version"]
 
         r_models = requests.get(
             f"http://127.0.0.1:{port}/v1/models",

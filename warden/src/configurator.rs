@@ -87,6 +87,17 @@ fn env_non_empty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// Returns `true` if `addr` is `localhost` or a loopback IP (`127.0.0.0/8`, `::1`).
+pub fn is_loopback_bind_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
@@ -220,9 +231,25 @@ impl GlobalConfig {
             config.jwt_public_key = Some(v.into_bytes());
         }
         apply_env_override!(&["BRIDGE_PORT", "PORT"] => config.bridge_port);
-        apply_env_override!(&["BRIDGE_ADDR"] => config.bridge_addr);
+        let bridge_addr_override = env_first(&["BRIDGE_ADDR"]);
+        if let Some(ref v) = bridge_addr_override {
+            config.bridge_addr = v.clone();
+        }
         apply_env_override!(opt &["WARDEN_JWT_AUDIENCE"] => config.warden_jwt_audience);
         apply_env_override!(opt &["WARDEN_JWT_ISSUER"] => config.warden_jwt_issuer);
+        if std::env::var("WARDEN_AUTH_MODE")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("local_device"))
+        {
+            if bridge_addr_override.is_none() && config.bridge_addr == default_bridge_addr() {
+                config.bridge_addr = "127.0.0.1".to_string();
+            } else if !is_loopback_bind_addr(&config.bridge_addr) {
+                return Err(SovereignError::ConfigError(
+                    "Security violation: WARDEN_AUTH_MODE=local_device requires a loopback BRIDGE_ADDR (127.0.0.1 or ::1)."
+                        .into(),
+                ));
+            }
+        }
         if let Some(v) = env_first(&["DEPLOYMENT_TIER"]) {
             config.deployment_tier = v.to_lowercase();
         }

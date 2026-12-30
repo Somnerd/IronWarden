@@ -59,7 +59,6 @@ impl JwtVerifier {
         issuer: &str,
     ) -> Result<Claims, SovereignError> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        use openssl::{hash::MessageDigest, pkey::PKey, sign::Verifier};
 
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
@@ -82,27 +81,60 @@ impl JwtVerifier {
             ));
         }
 
-        let pkey = PKey::public_key_from_pem(public_key_pem).map_err(|e| {
-            tracing::error!("FIPS JWT Failure: Invalid PEM - {}", e);
-            SovereignError::InternalError("Invalid RSA Public Key Configuration".into())
-        })?;
-
-        let mut verifier = Verifier::new(MessageDigest::sha256(), &pkey).map_err(|e| {
-            tracing::error!("FIPS JWT Failure: Verifier init failed - {}", e);
-            SovereignError::InternalError("Failed to initialize verifier".into())
-        })?;
-
         let msg = format!("{}.{}", parts[0], parts[1]);
-        verifier.update(msg.as_bytes()).map_err(|e| {
-            tracing::error!("FIPS JWT Failure: Verifier update failed - {}", e);
-            SovereignError::InternalError("Failed to update verifier".into())
-        })?;
-
         let sig = URL_SAFE_NO_PAD
             .decode(parts[2])
             .map_err(|_| SovereignError::UnauthorizedAccess("Invalid Signature Format".into()))?;
 
-        if !verifier.verify(&sig).unwrap_or(false) {
+        #[cfg(feature = "fips-openssl")]
+        let sig_valid = {
+            use openssl::{hash::MessageDigest, pkey::PKey, sign::Verifier};
+
+            let pkey = PKey::public_key_from_pem(public_key_pem).map_err(|e| {
+                tracing::error!("FIPS JWT Failure: Invalid PEM - {}", e);
+                SovereignError::InternalError("Invalid RSA Public Key Configuration".into())
+            })?;
+
+            let mut verifier = Verifier::new(MessageDigest::sha256(), &pkey).map_err(|e| {
+                tracing::error!("FIPS JWT Failure: Verifier init failed - {}", e);
+                SovereignError::InternalError("Failed to initialize verifier".into())
+            })?;
+
+            verifier.update(msg.as_bytes()).map_err(|e| {
+                tracing::error!("FIPS JWT Failure: Verifier update failed - {}", e);
+                SovereignError::InternalError("Failed to update verifier".into())
+            })?;
+
+            verifier.verify(&sig).unwrap_or(false)
+        };
+
+        #[cfg(not(feature = "fips-openssl"))]
+        let sig_valid = {
+            use rsa::pkcs1::DecodeRsaPublicKey;
+            use rsa::pkcs1v15::{Signature, VerifyingKey};
+            use rsa::pkcs8::DecodePublicKey;
+            use rsa::signature::Verifier;
+
+            let pem_str = std::str::from_utf8(public_key_pem).map_err(|e| {
+                tracing::error!("FIPS JWT Failure: Non-UTF-8 PEM - {}", e);
+                SovereignError::InternalError("Invalid RSA Public Key Configuration".into())
+            })?;
+
+            let pub_key = rsa::RsaPublicKey::from_public_key_pem(pem_str)
+                .or_else(|_| rsa::RsaPublicKey::from_pkcs1_pem(pem_str))
+                .map_err(|e| {
+                    tracing::error!("FIPS JWT Failure: Invalid PEM - {}", e);
+                    SovereignError::InternalError("Invalid RSA Public Key Configuration".into())
+                })?;
+
+            let verifying_key = VerifyingKey::<Sha256>::new(pub_key);
+            match Signature::try_from(sig.as_slice()) {
+                Ok(signature) => verifying_key.verify(msg.as_bytes(), &signature).is_ok(),
+                Err(_) => false,
+            }
+        };
+
+        if !sig_valid {
             tracing::error!("FIPS JWT Validation Failure: Signature mismatch");
             return Err(SovereignError::UnauthorizedAccess(
                 "Invalid or Expired Token".into(),
@@ -167,22 +199,31 @@ impl JwtVerifier {
         audience: &str,
         issuer: &str,
     ) -> Result<(Vec<u8>, String), SovereignError> {
-        let rsa = openssl::rsa::Rsa::generate(2048).map_err(|e| {
+        use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+        use rsa::pkcs8::EncodePublicKey;
+
+        let priv_key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).map_err(|e| {
             SovereignError::InternalError(format!(
                 "Failed to generate ephemeral RSA keypair: {}",
                 e
             ))
         })?;
-        let priv_pem = rsa.private_key_to_pem().map_err(|e| {
+        let priv_pem = priv_key.to_pkcs1_pem(LineEnding::LF).map_err(|e| {
             SovereignError::InternalError(format!("Failed to serialize RSA private key: {}", e))
         })?;
-        let pub_pem = rsa.public_key_to_pem().map_err(|e| {
-            SovereignError::InternalError(format!("Failed to serialize RSA public key: {}", e))
-        })?;
+        let pub_pem = priv_key
+            .to_public_key()
+            .to_public_key_pem(LineEnding::LF)
+            .map_err(|e| {
+                SovereignError::InternalError(format!("Failed to serialize RSA public key: {}", e))
+            })?
+            .into_bytes();
 
-        let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(&priv_pem).map_err(|e| {
-            SovereignError::InternalError(format!("Failed to load encoding key: {}", e))
-        })?;
+        let encoding_key =
+            jsonwebtoken::EncodingKey::from_rsa_pem(priv_pem.as_bytes()).map_err(|e| {
+                SovereignError::InternalError(format!("Failed to load encoding key: {}", e))
+            })?;
+        drop(priv_pem);
 
         #[derive(Serialize)]
         struct DemoClaims<'a> {
@@ -323,5 +364,72 @@ impl AadCipher {
         // Securely erase key material from memory
         key_bytes.zeroize();
         Ok(decrypted)
+    }
+}
+
+/// Prefix marking a `jwt_public_key` buffer as an on-device loopback bearer verifier
+/// rather than an RSA public key PEM.
+pub const LOCAL_BEARER_VERIFIER_PREFIX: &[u8] = b"IW_LOCAL_TOKEN_V1:";
+
+/// Generates a CSPRNG 32-byte encryption pepper and a CSPRNG `iw_local_<64-hex>` bearer token
+/// for zero-config on-device execution.
+pub fn generate_local_device_secrets() -> (Vec<u8>, String) {
+    let mut pepper = vec![0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut pepper);
+
+    let mut token_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+    let token = format!("iw_local_{}", hex::encode(token_bytes));
+    token_bytes.zeroize();
+
+    (pepper, token)
+}
+
+/// Encodes a local device bearer token into a tagged verifier buffer stored in `BridgeState`.
+pub fn encode_local_bearer_verifier(local_token: &str) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(LOCAL_BEARER_VERIFIER_PREFIX.len() + local_token.len());
+    blob.extend_from_slice(LOCAL_BEARER_VERIFIER_PREFIX);
+    blob.extend_from_slice(local_token.as_bytes());
+    blob
+}
+
+/// Returns `true` when `blob` holds an encoded on-device loopback bearer verifier.
+pub fn is_local_bearer_verifier(blob: &[u8]) -> bool {
+    blob.starts_with(LOCAL_BEARER_VERIFIER_PREFIX)
+}
+
+/// Constant-time verification of a candidate bearer token against an encoded local verifier blob.
+pub fn verify_local_bearer_token(
+    candidate: &str,
+    verifier_blob: &[u8],
+) -> Result<Claims, SovereignError> {
+    let expected = verifier_blob
+        .strip_prefix(LOCAL_BEARER_VERIFIER_PREFIX)
+        .ok_or_else(|| {
+            SovereignError::UnauthorizedAccess("Invalid local bearer verifier format".into())
+        })?;
+
+    if expected.is_empty() || candidate.len() != expected.len() {
+        return Err(SovereignError::UnauthorizedAccess(
+            "Invalid Local Device Token".into(),
+        ));
+    }
+
+    let diff = candidate
+        .as_bytes()
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
+
+    if diff == 0 {
+        Ok(Claims {
+            sub: "local_device".to_string(),
+            exp: usize::MAX,
+            roles: vec!["admin".to_string(), "privileged_search".to_string()],
+        })
+    } else {
+        Err(SovereignError::UnauthorizedAccess(
+            "Invalid Local Device Token".into(),
+        ))
     }
 }

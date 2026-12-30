@@ -1,6 +1,7 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use iw_core::{AadCipher, EnforcementAction, GroundingShield, PiiCategory, SovereignError};
 use secrecy::ExposeSecret;
+#[cfg(unix)]
 use serde::Serialize;
 use std::sync::LazyLock;
 use tracing::warn;
@@ -21,11 +22,13 @@ pub(crate) static INJECTION_BLOCKLIST: LazyLock<AhoCorasick> = LazyLock::new(|| 
         .unwrap()
 });
 
+#[cfg(unix)]
 #[derive(Serialize)]
 struct GuardrailPayload<'a> {
     prompt: &'a str,
 }
 
+#[cfg(unix)]
 pub(crate) async fn check_ml_sidecar(input: &str) -> Result<bool, SovereignError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket_path = std::env::var("WARDEN_ML_SIDECAR_SOCKET")
@@ -102,6 +105,24 @@ pub(crate) async fn check_ml_sidecar(input: &str) -> Result<bool, SovereignError
             ))
         }
     }
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn check_ml_sidecar(_input: &str) -> Result<bool, SovereignError> {
+    let require_sidecar = std::env::var("WARDEN_REQUIRE_ML_SIDECAR")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    if require_sidecar {
+        warn!(
+            "ML Guardrail Sidecar Unix socket is unsupported on this platform. Enforcing fail-closed policy (SEC-01)."
+        );
+        return Err(SovereignError::UnauthorizedAccess(
+            "ML Guardrail Sidecar Unix socket is unsupported on this platform — Fail-Closed Policy enforced"
+                .into(),
+        ));
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Debug)]

@@ -140,7 +140,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "app"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1668,7 +1668,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "iw-accuracy-suite"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "iw-warden",
  "iw_core",
@@ -1681,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "iw-cli"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "clap",
  "hkdf",
@@ -1695,11 +1695,12 @@ dependencies = [
 
 [[package]]
 name = "iw-integration-tests"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aead",
  "aes-gcm",
  "aho-corasick",
+ "arc-swap",
  "async-trait",
  "axum",
  "bincode",
@@ -1712,6 +1713,7 @@ dependencies = [
  "http-body-util",
  "iw-warden",
  "iw_core",
+ "iw_ffi",
  "iw_mcp",
  "iw_worker",
  "jsonwebtoken",
@@ -1738,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "iw-warden"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -1770,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "iw_core"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -1782,9 +1784,11 @@ dependencies = [
  "hkdf",
  "hmac",
  "jsonwebtoken",
+ "libc",
  "moka",
  "openssl",
  "rand 0.8.6",
+ "rsa",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1796,8 +1800,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "iw_ffi"
+version = "1.4.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "axum",
+ "hex",
+ "iw-warden",
+ "iw_core",
+ "iw_worker",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "iw_mcp"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -1814,32 +1836,38 @@ dependencies = [
 
 [[package]]
 name = "iw_worker"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bincode",
  "bytes",
  "chrono",
  "criterion",
  "dashmap 6.2.1",
+ "flate2",
  "flume",
  "futures",
  "hex",
  "hkdf",
  "hmac",
+ "httparse",
  "iw-warden",
  "iw_core",
- "libc",
  "moka",
  "pdf-extract",
  "quick-xml",
  "r2d2",
  "r2d2_sqlite",
+ "rcgen",
  "redis",
  "reqwest",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",
@@ -1847,11 +1875,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rusqlite",
+ "tokio-rustls",
  "tokio-stream",
  "tower_governor",
  "tracing",
  "unicode-normalization",
+ "url",
  "uuid",
+ "webpki-roots",
  "zeroize",
  "zip",
 ]
@@ -2905,6 +2936,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "redis"
 version = "0.27.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3045,6 +3089,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
+ "sha2",
  "signature",
  "spki",
  "subtle",
@@ -4451,6 +4496,15 @@ name = "writeable"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

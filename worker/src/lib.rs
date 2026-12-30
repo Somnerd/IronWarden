@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod grounding;
 pub mod librarian;
 pub mod metrics;
+pub mod mitm;
 pub mod ocr;
 pub mod proxy;
 pub mod router;
@@ -14,12 +15,15 @@ pub mod sqlite_pool;
 pub mod sse_proxy;
 pub mod storage;
 
-pub use audit::AsyncAuditor;
-pub use bridge::{create_bridge_router, BridgeState};
+pub use audit::{AsyncAuditor, DynamicRemoteForwarder, HttpAuditForwarder, RemoteAuditForwarder};
+pub use bridge::{
+    create_bridge_router, create_bridge_router_with_management, BridgeState, ManagedPolicyPayload,
+    ManagedRuntimeState, ManagementContext, PresetSwitchFn,
+};
 pub use grounding::{GroundingQueue, LocalSessionManager, SESSION_IDLE_TIMEOUT};
 pub use librarian::LocalLibrarian;
-pub use metrics::GatewayMetrics;
-pub use ocr::{OcrWorker, TesseractOcr};
+pub use metrics::{GatewayMetrics, RedactionEvent};
+pub use ocr::{ocr_capabilities, OcrCapabilities, OcrWorker, TesseractOcr};
 pub use router::OpenAIGateway;
 pub use storage::WorkerStorage;
 

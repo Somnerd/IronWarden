@@ -172,6 +172,8 @@ pub(crate) async fn process_and_audit_text(
         return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
 
+    state.metrics.record_redaction_event("proxy", &report);
+
     if report.is_blocked {
         state
             .metrics

@@ -23,7 +23,6 @@ chrono.workspace = true
 serde.workspace = true
 unicode-normalization.workspace = true
 zeroize.workspace = true
-libc.workspace = true
 
 # SearchBoost Bridge Dependencies
 axum.workspace = true
@@ -42,6 +41,16 @@ r2d2_sqlite.workspace = true
 pdf-extract.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+flate2.workspace = true
+httparse.workspace = true
+url.workspace = true
+base64.workspace = true
+arc-swap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
